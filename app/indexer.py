@@ -120,7 +120,7 @@ def set_design_updated_state(item_id: str, is_ready: bool) -> None:
 
 
 def get_hash(text: str) -> str:
-    return hashlib.md5(text.encode("utf-8")).hexdigest()[:12]
+    return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def resolve_photo_with_source(

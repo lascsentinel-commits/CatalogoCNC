@@ -8,3 +8,12 @@ cache/*.svg
 .venv/
 venv/
 windows_explorer_integration/ugs_path.txt
+# Security hygiene
+.env
+.env.*
+!.env.example
+**/.backups/
+*.bak*
+*.pyc
+*.db
+*.sqlite*

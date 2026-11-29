@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+import app.indexer as cnc_indexer
 from app.indexer import (
     scan_all_designs,
     load_ignored,
@@ -31,20 +33,71 @@ from app.gcode_parser import generate_toolpath_svg
 
 app = FastAPI(title="Catálogo CNC · Ámbar del Sur & Guissel", version="3.0.0")
 
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "ALLOWED_ORIGINS",
+        "http://127.0.0.1:8090,http://localhost:8090,http://127.0.0.1:8000,http://localhost:8000",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    return response
+
 
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-UGS_BIN = "/home/dhamit/Descargas/ugsplatform-linux-x64/bin/ugsplatform"
+UGS_BIN = os.environ.get("UGS_LINUX_BIN", "/home/dhamit/Descargas/ugsplatform-linux-x64/bin/ugsplatform")
 INVALID_NAME_CHARS = set('/\\:*?"<>|')
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def _allowed_roots() -> tuple[Path, ...]:
+    roots = [cnc_indexer.MASTER_ROOT, cnc_indexer.CAPTURES_DIR, cnc_indexer.CACHE_DIR]
+    extra = os.environ.get("CNC_EXTRA_ROOTS", "")
+    for item in extra.split(os.pathsep):
+        if item.strip():
+            roots.append(Path(item.strip()))
+    return tuple(roots)
+
+
+def _validate_safe_path(raw_path: Optional[str], roots: Optional[tuple[Path, ...]] = None) -> Path:
+    if not raw_path or not str(raw_path).strip():
+        raise HTTPException(status_code=400, detail="Ruta vacía o inválida")
+    resolved = Path(raw_path).resolve()
+    for root in (roots if roots is not None else _allowed_roots()):
+        try:
+            if resolved.is_relative_to(root.resolve()):
+                return resolved
+        except Exception:
+            continue
+    raise HTTPException(status_code=403, detail="Acceso denegado: ruta fuera del catálogo permitido")
+
+
+def _validate_safe_id(raw_id: Optional[str], field_name: str = "id") -> Optional[str]:
+    if raw_id is None:
+        return None
+    if not SAFE_ID_RE.fullmatch(raw_id):
+        raise HTTPException(status_code=400, detail=f"{field_name} inválido")
+    return raw_id
 
 
 def _find_design_meta(design_id: Optional[str] = None, file_id: Optional[str] = None):
@@ -314,12 +367,15 @@ async def toggle_design_updated(req: ToggleUpdatedRequest):
 
 @app.get("/api/preview-svg")
 async def get_preview_svg(path: str):
-    p = Path(path)
-    if not p.exists():
+    p = _validate_safe_path(path, (cnc_indexer.MASTER_ROOT,))
+    if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="Archivo no encontrado")
 
-    cache_key = f"{p.stem}_{p.stat().st_size}.svg"
-    cached_file = CACHE_DIR / cache_key
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", p.stem)[:60]
+    cache_key = f"{safe_stem}_{get_hash(str(p))}_{p.stat().st_size}.svg"
+    cached_file = (cnc_indexer.CACHE_DIR / cache_key).resolve()
+    if not cached_file.is_relative_to(cnc_indexer.CACHE_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="Clave de caché inválida")
     if cached_file.exists():
         with open(cached_file, "r", encoding="utf-8") as f:
             return Response(content=f.read(), media_type="image/svg+xml")
@@ -336,7 +392,7 @@ async def get_preview_svg(path: str):
 
 @app.get("/api/image")
 async def get_image(path: str):
-    p = Path(path)
+    p = _validate_safe_path(path, (cnc_indexer.MASTER_ROOT, cnc_indexer.CAPTURES_DIR, cnc_indexer.CACHE_DIR))
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="Imagen no encontrada")
     return FileResponse(str(p))
@@ -348,7 +404,7 @@ class OpenUGSRequest(BaseModel):
 
 @app.post("/api/open-ugs")
 async def open_in_ugs(req: OpenUGSRequest):
-    p = Path(req.file_path)
+    p = _validate_safe_path(req.file_path, (cnc_indexer.MASTER_ROOT,))
     if not p.exists():
         raise HTTPException(status_code=404, detail="Archivo no encontrado")
 
@@ -363,8 +419,8 @@ async def open_in_ugs(req: OpenUGSRequest):
             return {"success": True, "message": f"Abriendo con asociación de Windows: {p.name}"}
         else:
             env = os.environ.copy()
-            env["DISPLAY"] = ":0"
-            env["XAUTHORITY"] = "/home/dhamit/.Xauthority"
+            env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+            env["XAUTHORITY"] = os.environ.get("XAUTHORITY", str(Path.home() / ".Xauthority"))
             cmd = [UGS_BIN, "--open", str(p)]
             subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return {"success": True, "message": f"Abriendo en UGS: {p.name}"}
@@ -379,8 +435,8 @@ class OpenFolderRequest(BaseModel):
 
 @app.post("/api/open-folder")
 async def open_folder(req: OpenFolderRequest):
-    target_file = Path(req.file_path) if req.file_path else None
-    target_dir = Path(req.folder_path) if req.folder_path else (target_file.parent if target_file else None)
+    target_file = _validate_safe_path(req.file_path, (cnc_indexer.MASTER_ROOT, cnc_indexer.CAPTURES_DIR)) if req.file_path else None
+    target_dir = _validate_safe_path(req.folder_path, (cnc_indexer.MASTER_ROOT, cnc_indexer.CAPTURES_DIR)) if req.folder_path else (target_file.parent if target_file else None)
 
     if not target_dir or not target_dir.exists():
         raise HTTPException(status_code=404, detail="Carpeta no encontrada")
@@ -413,19 +469,21 @@ class RenameFileRequest(BaseModel):
 @app.post("/api/rename-file")
 async def rename_file(req: RenameFileRequest):
     """Renombra un archivo de corte (.nc, .c2d, etc.) conservando su extensión y capturas asociadas."""
-    old_path = Path(req.file_path)
+    old_path = _validate_safe_path(req.file_path, (cnc_indexer.MASTER_ROOT,))
     if not old_path.exists() or not old_path.is_file():
         raise HTTPException(status_code=404, detail="Archivo original no encontrado")
 
     clean_name = req.new_name.strip()
-    if not clean_name or any(ch in INVALID_NAME_CHARS for ch in clean_name):
+    if not clean_name or clean_name in (".", "..") or ".." in clean_name or any(ch in INVALID_NAME_CHARS for ch in clean_name):
         raise HTTPException(status_code=400, detail="Nombre de archivo inválido")
 
     orig_ext = old_path.suffix
     if orig_ext and not clean_name.lower().endswith(orig_ext.lower()):
         clean_name = f"{clean_name}{orig_ext}"
 
-    new_path = old_path.with_name(clean_name)
+    new_path = old_path.with_name(clean_name).resolve()
+    if not new_path.is_relative_to(cnc_indexer.MASTER_ROOT.resolve()):
+        raise HTTPException(status_code=403, detail="Nombre destino fuera del catálogo")
     if new_path == old_path:
         return {"success": True, "new_path": str(new_path), "new_name": new_path.name}
     if new_path.exists():
@@ -474,15 +532,17 @@ class RenameFolderRequest(BaseModel):
 @app.post("/api/rename-design-folder")
 async def rename_design_folder(req: RenameFolderRequest):
     """Renombra la carpeta del diseño y migra su captura y estado."""
-    old_dir = Path(req.folder_path)
+    old_dir = _validate_safe_path(req.folder_path, (cnc_indexer.MASTER_ROOT,))
     if not old_dir.exists() or not old_dir.is_dir():
         raise HTTPException(status_code=404, detail="Carpeta original no encontrada")
 
     clean_name = req.new_name.strip()
-    if not clean_name or any(ch in INVALID_NAME_CHARS for ch in clean_name):
+    if not clean_name or clean_name in (".", "..") or ".." in clean_name or any(ch in INVALID_NAME_CHARS for ch in clean_name):
         raise HTTPException(status_code=400, detail="Nombre de carpeta inválido")
 
-    new_dir = old_dir.parent / clean_name
+    new_dir = (old_dir.parent / clean_name).resolve()
+    if not new_dir.is_relative_to(cnc_indexer.MASTER_ROOT.resolve()):
+        raise HTTPException(status_code=403, detail="Carpeta destino fuera del catálogo")
     if new_dir == old_dir:
         return {"success": True, "new_folder_path": str(new_dir), "new_name": new_dir.name}
     if new_dir.exists():
@@ -518,28 +578,35 @@ class UploadCaptureBase64(BaseModel):
 
 @app.post("/api/save-clipboard-capture")
 async def save_clipboard_capture(req: UploadCaptureBase64):
+    safe_design_id = _validate_safe_id(req.design_id, "design_id")
+    safe_file_id = _validate_safe_id(req.file_id, "file_id")
+    if req.folder_path:
+        _validate_safe_path(req.folder_path, (cnc_indexer.MASTER_ROOT,))
+    if req.file_path:
+        _validate_safe_path(req.file_path, (cnc_indexer.MASTER_ROOT,))
+
     data = req.image_base64
     if "," in data:
         data = data.split(",", 1)[1]
 
     try:
-        img_bytes = base64.b64decode(data)
-        out_path = CAPTURES_DIR / f"{req.design_id}.png"
+        img_bytes = base64.b64decode(data, validate=True)
+        out_path = _validate_safe_path(str(cnc_indexer.CAPTURES_DIR / f"{safe_design_id}.png"), (cnc_indexer.CAPTURES_DIR,))
         with open(out_path, "wb") as f:
             f.write(img_bytes)
 
-        set_design_updated_state(req.design_id, True)
+        set_design_updated_state(safe_design_id, True)
 
-        if req.file_id:
-            var_path = CAPTURES_DIR / f"{req.file_id}.png"
+        if safe_file_id:
+            var_path = _validate_safe_path(str(cnc_indexer.CAPTURES_DIR / f"{safe_file_id}.png"), (cnc_indexer.CAPTURES_DIR,))
             with open(var_path, "wb") as f:
                 f.write(img_bytes)
-            set_design_updated_state(req.file_id, True)
+            set_design_updated_state(safe_file_id, True)
 
         folder_path = req.folder_path
         file_path = req.file_path
         if not folder_path or not file_path:
-            meta_dir, meta_file, _ = _find_design_meta(design_id=req.design_id, file_id=req.file_id)
+            meta_dir, meta_file, _ = _find_design_meta(design_id=safe_design_id, file_id=safe_file_id)
             folder_path = folder_path or meta_dir
             file_path = file_path or meta_file
 
@@ -547,6 +614,8 @@ async def save_clipboard_capture(req: UploadCaptureBase64):
 
         scan_all_designs(force_refresh=True)
         return {"success": True, "photo_path": str(out_path), "synced_to_folder": synced}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error guardando imagen: {str(e)}")
 
@@ -560,6 +629,13 @@ class TriggerScreenshotRequest(BaseModel):
 
 @app.post("/api/trigger-screenshot")
 async def trigger_screenshot(req: TriggerScreenshotRequest):
+    safe_design_id = _validate_safe_id(req.design_id, "design_id")
+    safe_file_id = _validate_safe_id(req.file_id, "file_id")
+    if req.folder_path:
+        _validate_safe_path(req.folder_path, (cnc_indexer.MASTER_ROOT,))
+    if req.file_path:
+        _validate_safe_path(req.file_path, (cnc_indexer.MASTER_ROOT,))
+
     if os.name == "nt":
         try:
             subprocess.Popen(["explorer.exe", "ms-screenclip:"])
@@ -571,10 +647,10 @@ async def trigger_screenshot(req: TriggerScreenshotRequest):
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    out_path = CAPTURES_DIR / f"{req.design_id}.png"
+    out_path = _validate_safe_path(str(cnc_indexer.CAPTURES_DIR / f"{safe_design_id}.png"), (cnc_indexer.CAPTURES_DIR,))
     env = os.environ.copy()
-    env["DISPLAY"] = ":0"
-    env["XAUTHORITY"] = "/home/dhamit/.Xauthority"
+    env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+    env["XAUTHORITY"] = os.environ.get("XAUTHORITY", str(Path.home() / ".Xauthority"))
 
     try:
         proc = subprocess.Popen(
@@ -585,18 +661,18 @@ async def trigger_screenshot(req: TriggerScreenshotRequest):
 
         if out_path.exists() and out_path.stat().st_size > 500:
             img_bytes = out_path.read_bytes()
-            set_design_updated_state(req.design_id, True)
+            set_design_updated_state(safe_design_id, True)
 
-            if req.file_id:
-                var_path = CAPTURES_DIR / f"{req.file_id}.png"
+            if safe_file_id:
+                var_path = _validate_safe_path(str(cnc_indexer.CAPTURES_DIR / f"{safe_file_id}.png"), (cnc_indexer.CAPTURES_DIR,))
                 with open(var_path, "wb") as dst:
                     dst.write(img_bytes)
-                set_design_updated_state(req.file_id, True)
+                set_design_updated_state(safe_file_id, True)
 
             folder_path = req.folder_path
             file_path = req.file_path
             if not folder_path or not file_path:
-                meta_dir, meta_file, _ = _find_design_meta(design_id=req.design_id, file_id=req.file_id)
+                meta_dir, meta_file, _ = _find_design_meta(design_id=safe_design_id, file_id=safe_file_id)
                 folder_path = folder_path or meta_dir
                 file_path = file_path or meta_file
 

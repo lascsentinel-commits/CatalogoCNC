@@ -169,7 +169,12 @@ async function fetchCollections() {
 
     renderCurrentView();
   } catch (e) {
-    foldersList.innerHTML = `<div class="empty-state"><p>Error cargando catálogo: ${escapeHtml(e.message)}</p></div>`;
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    const p = document.createElement('p');
+    p.textContent = `Error cargando catálogo: ${e.message}`;
+    empty.appendChild(p);
+    foldersList.replaceChildren(empty);
   }
 }
 
@@ -205,7 +210,12 @@ function getFilteredDesignsForFolder(folder) {
 function renderCurrentView() {
   const currentCol = catalogData.find(c => c.id === selectedCollection);
   if (!currentCol) {
-    foldersList.innerHTML = '<div class="empty-state"><p>Colección no encontrada</p></div>';
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    const p = document.createElement('p');
+    p.textContent = 'Colección no encontrada';
+    empty.appendChild(p);
+    foldersList.replaceChildren(empty);
     return;
   }
 
@@ -250,20 +260,21 @@ function renderCurrentView() {
     foldersList.innerHTML = `
       <div class="empty-state">
         <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <p>${emptyMsg}</p>
+        <p>${escapeHtml(emptyMsg)}</p>
       </div>
     `;
     return;
   }
 
-  foldersList.innerHTML = '';
+  foldersList.textContent = '';
 
   folders.forEach(folder => {
     const matchingDesigns = getFilteredDesignsForFolder(folder);
     const isOpen = openFolders.has(folder.folder_id) || Boolean(searchQuery) || statusFilter !== 'all';
 
-    const readyInFolder = (folder.designs || []).filter(d => !d.is_ignored && d.is_updated).length;
-    const pendingInFolder = (folder.designs || []).filter(d => !d.is_ignored && !d.is_updated).length;
+    const readyInFolder = Number((folder.designs || []).filter(d => !d.is_ignored && d.is_updated).length);
+    const pendingInFolder = Number((folder.designs || []).filter(d => !d.is_ignored && !d.is_updated).length);
+    const safeFolderId = escapeHtml(folder.folder_id);
 
     const wrapper = document.createElement('div');
     wrapper.className = 'folder-card-wrapper';
@@ -272,28 +283,28 @@ function renderCurrentView() {
     const header = document.createElement('div');
     header.className = 'folder-card-header';
     header.innerHTML = `
-      <div class="folder-info-left" onclick="toggleFolderAccordion('${folder.folder_id}')">
+      <div class="folder-info-left" onclick="toggleFolderAccordion('${safeFolderId}')">
         <div class="folder-icon-box">📁</div>
         <div class="folder-title-stack">
           <div class="folder-title-line">
             <span class="folder-name-title">${escapeHtml(folder.name)}</span>
-            <span class="folder-designs-badge">${matchingDesigns.length} diseño(s) · ${folder.total_files} archivos</span>
+            <span class="folder-designs-badge">${Number(matchingDesigns.length)} diseño(s) · ${Number(folder.total_files)} archivos</span>
           </div>
           <div class="folder-progress-badges">
-            <span class="badge-ready-count">🟢 ${readyInFolder} Listo(s)</span>
-            <span class="badge-pending-count">🔴 ${pendingInFolder} Falta(n)</span>
+            <span class="badge-ready-count">🟢 ${Number(readyInFolder)} Listo(s)</span>
+            <span class="badge-pending-count">🔴 ${Number(pendingInFolder)} Falta(n)</span>
           </div>
         </div>
       </div>
       <div class="folder-actions-right">
-        <button class="btn-secondary btn-sm" onclick="openFolderById('${folder.folder_id}', event)" title="Abrir carpeta contenedora">
+        <button class="btn-secondary btn-sm" onclick="openFolderById('${safeFolderId}', event)" title="Abrir carpeta contenedora">
           📂 Abrir Carpeta
         </button>
-        <button class="btn-expand-folder" id="btn-exp-${folder.folder_id}" onclick="toggleFolderAccordion('${folder.folder_id}')">
-          ${isOpen ? 'Ocultar ▲' : 'Ver Modelos ▼'}
+        <button class="btn-expand-folder" id="btn-exp-${safeFolderId}" onclick="toggleFolderAccordion('${safeFolderId}')">
+          ${escapeHtml(isOpen ? 'Ocultar ▲' : 'Ver Modelos ▼')}
         </button>
-        <button class="btn-danger-outline" onclick="toggleFolderDiscard('${folder.folder_id}', event)" title="Eliminar del catálogo (no del computador)">
-          ${folder.is_ignored ? '🔄 Restaurar' : '🗑️ Descartar'}
+        <button class="btn-danger-outline" onclick="toggleFolderDiscard('${safeFolderId}', event)" title="Eliminar del catálogo (no del computador)">
+          ${escapeHtml(folder.is_ignored ? '🔄 Restaurar' : '🗑️ Descartar')}
         </button>
       </div>
     `;
@@ -319,7 +330,7 @@ function toggleFolderAccordion(folderId) {
   if (openFolders.has(folderId)) {
     openFolders.delete(folderId);
     if (accordion) accordion.classList.remove('open');
-    if (btn) btn.innerHTML = 'Ver Modelos ▼';
+    if (btn) btn.textContent = 'Ver Modelos ▼';
   } else {
     openFolders.add(folderId);
     if (accordion) {
@@ -329,17 +340,20 @@ function toggleFolderAccordion(folderId) {
         if (folder) renderFolderDesigns(folder, accordion, getFilteredDesignsForFolder(folder));
       }
     }
-    if (btn) btn.innerHTML = 'Ocultar ▲';
+    if (btn) btn.textContent = 'Ocultar ▲';
   }
 }
 
 function renderFolderDesigns(folder, container, prefilteredDesigns) {
-  container.innerHTML = '';
+  container.textContent = '';
 
   const activeDesigns = prefilteredDesigns || getFilteredDesignsForFolder(folder);
 
   if (activeDesigns.length === 0) {
-    container.innerHTML = '<small style="color:var(--text-dim); padding:10px;">No hay modelos disponibles con este filtro en esta carpeta.</small>';
+    const emptySmall = document.createElement('small');
+    emptySmall.style.cssText = 'color:var(--text-dim); padding:10px;';
+    emptySmall.textContent = 'No hay modelos disponibles con este filtro en esta carpeta.';
+    container.appendChild(emptySmall);
     return;
   }
 
@@ -379,11 +393,12 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
       hintText = 'Sin vista previa (Falta foto real)';
     }
 
+    const safeDesignId = escapeHtml(design.id);
     const isBoxActive = (activePasteDesignId === design.id);
     const thumbHtml = `
       <div class="preview-thumb-box ${isBoxActive ? 'paste-active' : ''}"
-           id="thumb-box-${design.id}"
-           onclick="selectBoxForPaste('${design.id}', event)"
+           id="thumb-box-${safeDesignId}"
+           onclick="selectBoxForPaste('${safeDesignId}', event)"
            title="Haz clic aquí y presiona Ctrl + V para pegar captura real">
         ${thumbInner}
         ${isBoxActive ? '<div class="paste-overlay-hint">📋 Pega con Ctrl + V</div>' : ''}
@@ -414,7 +429,8 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
       const label = `${v.broca} | ${v.dim_label} | ${v.name}`;
       const isPhoto = (v.has_real_photo && v.photo_path) ? '1' : '0';
       const pPath = v.photo_path || '';
-      return `<option value="${v.file_id}" data-path="${escapeHtml(v.path)}" data-folder="${escapeHtml(v.folder_path || '')}" data-hasphoto="${isPhoto}" data-photopath="${escapeHtml(pPath)}" data-fileid="${v.file_id}" data-name="${escapeHtml(v.name)}">${escapeHtml(label)}</option>`;
+      const safeVarId = escapeHtml(v.file_id);
+      return `<option value="${safeVarId}" data-path="${escapeHtml(v.path)}" data-folder="${escapeHtml(v.folder_path || '')}" data-hasphoto="${isPhoto}" data-photopath="${escapeHtml(pPath)}" data-fileid="${safeVarId}" data-name="${escapeHtml(v.name)}">${escapeHtml(label)}</option>`;
     }).join('');
 
     const statusBanner = isReady
@@ -423,12 +439,12 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
 
     card.innerHTML = `
       <div class="model-left">
-        <input type="checkbox" class="model-checkbox" title="Seleccionar para corte" ${isDesignSelected(design) ? 'checked' : ''} onchange="toggleDesignSelection('${design.id}')">
+        <input type="checkbox" class="model-checkbox" title="Seleccionar para corte" ${isDesignSelected(design) ? 'checked' : ''} onchange="toggleDesignSelection('${safeDesignId}')">
         <div class="model-details">
           <div class="model-status-banner-row">
             ${statusBanner}
             <button class="btn-status-toggle ${isReady ? 'btn-mark-pending' : 'btn-mark-ready'}"
-                    onclick="toggleDesignUpdated('${design.id}', ${!isReady})"
+                    onclick="toggleDesignUpdated('${safeDesignId}', ${!isReady})"
                     title="Cambiar estado visual rojo/verde manualmente">
               ${isReady ? '⏳ Marcar Pendiente (Rojo)' : '✅ Marcar Listo (Verde)'}
             </button>
@@ -436,7 +452,7 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
 
           <div class="model-title-row">
             <span class="model-title">${escapeHtml(design.name)}</span>
-            <button class="btn-inline-rename" onclick="renameDesignFolder('${design.id}')" title="Cambiar nombre de la carpeta del diseño">
+            <button class="btn-inline-rename" onclick="renameDesignFolder('${safeDesignId}')" title="Cambiar nombre de la carpeta del diseño">
               ✏️ Renombrar Diseño
             </button>
           </div>
@@ -446,25 +462,25 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
 
           <div class="variant-picker-row">
             <label style="font-size:0.75rem; color:var(--text-dim); font-weight:600; white-space:nowrap;">Archivo de corte:</label>
-            <select class="variant-select" id="select-var-${design.id}" onchange="changeDesignPreview('${design.id}', this)">
+            <select class="variant-select" id="select-var-${safeDesignId}" onchange="changeDesignPreview('${safeDesignId}', this)">
               ${selectOptions}
             </select>
-            <button class="btn-inline-rename" onclick="renameSelectedVariantFile('${design.id}')" title="Cambiar el nombre real del archivo .nc o .c2d seleccionado">
+            <button class="btn-inline-rename" onclick="renameSelectedVariantFile('${safeDesignId}')" title="Cambiar el nombre real del archivo .nc o .c2d seleccionado">
               ✏️ Renombrar Archivo
             </button>
           </div>
 
           <div class="model-actions-row">
-            <button class="btn-primary btn-sm" onclick="openSelectedVariantInUGS('${design.id}')">
+            <button class="btn-primary btn-sm" onclick="openSelectedVariantInUGS('${safeDesignId}')">
               🚀 Abrir con UGS
             </button>
-            <button class="btn-secondary btn-sm" onclick="triggerScreenCapture('${design.id}')" title="Tomar captura y asignar imagen real">
+            <button class="btn-secondary btn-sm" onclick="triggerScreenCapture('${safeDesignId}')" title="Tomar captura y asignar imagen real">
               📸 Capturar / Pegar
             </button>
-            <button class="btn-secondary btn-sm" onclick="openSelectedVariantFolder('${design.id}')" title="Abrir carpeta contenedora y seleccionar archivo">
+            <button class="btn-secondary btn-sm" onclick="openSelectedVariantFolder('${safeDesignId}')" title="Abrir carpeta contenedora y seleccionar archivo">
               📁 Abrir Carpeta
             </button>
-            <button class="btn-text-danger btn-sm" onclick="toggleDesignDiscard('${design.id}')" title="Descartar este diseño individual">
+            <button class="btn-text-danger btn-sm" onclick="toggleDesignDiscard('${safeDesignId}')" title="Descartar este diseño individual">
               🗑️ Descartar
             </button>
           </div>
@@ -472,8 +488,8 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
       </div>
       <div class="model-right">
         ${thumbHtml}
-        <small id="thumb-hint-${design.id}" style="color:var(--text-dim); font-size:0.7rem; text-align:center;">
-          ${hintText}
+        <small id="thumb-hint-${safeDesignId}" style="color:var(--text-dim); font-size:0.7rem; text-align:center;">
+          ${escapeHtml(hintText)}
         </small>
       </div>
     `;
@@ -680,16 +696,24 @@ function changeDesignPreview(designId, selectEl) {
   if (!box) return;
 
   if (hasPhoto && photoPath) {
-    box.innerHTML = `
-      <img src="/api/image?path=${encodeURIComponent(photoPath)}&t=${Date.now()}" alt="Foto del corte" loading="lazy">
-      <span class="thumb-tag tag-photo">📷 FOTO</span>
-    `;
+    const img = document.createElement('img');
+    img.src = `/api/image?path=${encodeURIComponent(photoPath)}&t=${Date.now()}`;
+    img.alt = 'Foto del corte';
+    img.loading = 'lazy';
+    const tag = document.createElement('span');
+    tag.className = 'thumb-tag tag-photo';
+    tag.textContent = '📷 FOTO';
+    box.replaceChildren(img, tag);
     if (hintEl) hintEl.textContent = 'Foto real asignada (Ctrl+V cambia)';
   } else if (filePath) {
-    box.innerHTML = `
-      <img src="/api/preview-svg?path=${encodeURIComponent(filePath)}" alt="Vector Gcode" loading="lazy">
-      <span class="thumb-tag tag-vector">📐 VECTOR</span>
-    `;
+    const img = document.createElement('img');
+    img.src = `/api/preview-svg?path=${encodeURIComponent(filePath)}`;
+    img.alt = 'Vector Gcode';
+    img.loading = 'lazy';
+    const tag = document.createElement('span');
+    tag.className = 'thumb-tag tag-vector';
+    tag.textContent = '📐 VECTOR';
+    box.replaceChildren(img, tag);
     if (hintEl) hintEl.textContent = 'Solo vector G-code (Falta foto real)';
   }
 }
@@ -744,7 +768,7 @@ function selectBoxForPaste(designId, event) {
     const hint = document.createElement('div');
     hint.className = 'paste-overlay-hint';
     hint.id = `hint-${designId}`;
-    hint.innerHTML = '📋 ¡Presiona Ctrl + V ahora!';
+    hint.textContent = '📋 ¡Presiona Ctrl + V ahora!';
     box.appendChild(hint);
   }
   showToast('Cuadro seleccionado: presiona Ctrl + V para pegar la captura real');
@@ -945,16 +969,18 @@ function updateCartUI() {
       thumbSrc = `/api/preview-svg?path=${encodeURIComponent(item.file.path)}`;
     }
 
+    const safeFileId = escapeHtml(fileId);
+    const safeQty = Number.parseInt(item.qty || 1, 10) || 1;
     row.innerHTML = `
-      <img src="${thumbSrc}" class="cart-item-thumb" alt="Thumb">
+      <img src="${escapeHtml(thumbSrc)}" class="cart-item-thumb" alt="Thumb">
       <div class="cart-item-info">
         <span class="cart-item-title">${escapeHtml(item.design.name)}</span>
         <span class="cart-item-sub">[${escapeHtml(item.file.broca)}] ${escapeHtml(item.file.name)} (${escapeHtml(dims)})</span>
       </div>
       <div class="cart-item-qty">
         <label style="font-size:0.75rem; color:var(--text-dim);">Cant:</label>
-        <input type="number" min="1" max="999" value="${item.qty || 1}" onchange="updateItemQty('${fileId}', this.value)">
-        <button class="btn-icon" onclick="removeCartItem('${fileId}')" title="Quitar">✕</button>
+        <input type="number" min="1" max="999" value="${safeQty}" onchange="updateItemQty('${safeFileId}', this.value)">
+        <button class="btn-icon" onclick="removeCartItem('${safeFileId}')" title="Quitar">✕</button>
       </div>
     `;
     cartItemsList.appendChild(row);
