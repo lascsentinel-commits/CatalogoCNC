@@ -43,4 +43,4 @@ jobs:
           pip install bandit ruff pytest httpx fastapi flask pillow mss pydantic python-dotenv
           bandit -r . --skip B404,B603,B607,B110,B112 -x ./.git,./.venv,./tests,./node_modules || true
           ruff check --select S113,S310,S324,S501,S506,S602,S608,S701,B006,B018 --exclude .git,.venv,tests,node_modules . || true
-          python -m pytest tests/test_security.py -v
+          python -m pytest tests/ -v

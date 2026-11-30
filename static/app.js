@@ -3,10 +3,17 @@ let catalogData = []; // Colecciones completas
 let selectedCollection = 'ambar';
 let showOnlyIgnored = false;
 let statusFilter = 'all'; // 'all' | 'pending' | 'updated'
+let c2dFilter = 'all'; // 'all' | 'with_c2d' | 'missing_c2d'
 let searchQuery = '';
 let openFolders = new Set(); // IDs de carpetas desplegadas
 let cartItems = {}; // { file_id: { file, design, qty: 1 } }
 let activePasteDesignId = null;
+const gcodeInfoCache = new Map();
+const gcodePendingRequests = new Map();
+let currentModalGcodeInfo = null;
+let currentModalContext = null; // { designId, filePath, fileName }
+let currentModalTab = 'view'; // 'view' | 'edit'
+let gcodePassesEditMode = 'keep'; // 'keep' | 'passes' | 'stepdown'
 
 // Elementos DOM
 const searchInput = document.getElementById('searchInput');
@@ -27,6 +34,14 @@ const btnClearCart = document.getElementById('btnClearCart');
 const btnCopyClipboard = document.getElementById('btnCopyClipboard');
 const btnDownloadTxt = document.getElementById('btnDownloadTxt');
 const toast = document.getElementById('toast');
+const gcodeModal = document.getElementById('gcodeModal');
+const gcodeModalTitle = document.getElementById('gcodeModalTitle');
+const gcodeModalSubtitle = document.getElementById('gcodeModalSubtitle');
+const gcodeModalBody = document.getElementById('gcodeModalBody');
+const btnCopyGcodeSpecs = document.getElementById('btnCopyGcodeSpecs');
+const btnGcodeTabView = document.getElementById('btnGcodeTabView');
+const btnGcodeTabEdit = document.getElementById('btnGcodeTabEdit');
+const gcodeFormAnnouncer = document.getElementById('gcodeFormAnnouncer');
 
 // Secciones principales
 const heroAmbar = document.getElementById('heroAmbar');
@@ -41,6 +56,8 @@ const statFolders = document.getElementById('statFolders');
 const statDesigns = document.getElementById('statDesigns');
 const statPending = document.getElementById('statPending');
 const statReady = document.getElementById('statReady');
+const statWithC2d = document.getElementById('statWithC2d');
+const statMissingC2d = document.getElementById('statMissingC2d');
 const statAmbarFolders = document.getElementById('statAmbarFolders');
 const statAmbarDesigns = document.getElementById('statAmbarDesigns');
 const statGuisselFolders = document.getElementById('statGuisselFolders');
@@ -52,6 +69,13 @@ const btnFilterReady = document.getElementById('btnFilterReady');
 const countFilterAll = document.getElementById('countFilterAll');
 const countFilterPending = document.getElementById('countFilterPending');
 const countFilterReady = document.getElementById('countFilterReady');
+
+const btnFilterC2dAll = document.getElementById('btnFilterC2dAll');
+const btnFilterC2dYes = document.getElementById('btnFilterC2dYes');
+const btnFilterC2dNo = document.getElementById('btnFilterC2dNo');
+const countC2dAll = document.getElementById('countC2dAll');
+const countC2dYes = document.getElementById('countC2dYes');
+const countC2dNo = document.getElementById('countC2dNo');
 
 document.addEventListener('DOMContentLoaded', () => {
   loadSavedCart();
@@ -125,6 +149,32 @@ function setupEventListeners() {
       clearActivePasteBox();
     }
   });
+
+  if (btnCopyGcodeSpecs) {
+    btnCopyGcodeSpecs.addEventListener('click', copyModalGcodeSpecs);
+  }
+  if (btnGcodeTabView) {
+    btnGcodeTabView.addEventListener('click', () => switchGcodeModalTab('view'));
+  }
+  if (btnGcodeTabEdit) {
+    btnGcodeTabEdit.addEventListener('click', () => switchGcodeModalTab('edit'));
+  }
+
+  // Fallback light-dismiss en navegadores sin HTMLDialogElement.prototype.closedBy
+  if (gcodeModal && !('closedBy' in HTMLDialogElement.prototype)) {
+    const isOutside = (e) => {
+      const r = gcodeModal.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    gcodeModal.addEventListener('pointerdown', (e) => {
+      pressedOutside = isOutside(e);
+    });
+    gcodeModal.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isOutside(e)) gcodeModal.close();
+      pressedOutside = false;
+    });
+  }
 }
 
 function setStatusFilter(mode) {
@@ -132,6 +182,26 @@ function setStatusFilter(mode) {
   btnFilterAll.classList.toggle('active', mode === 'all');
   btnFilterPending.classList.toggle('active', mode === 'pending');
   btnFilterReady.classList.toggle('active', mode === 'updated');
+  btnFilterAll.setAttribute('aria-pressed', String(mode === 'all'));
+  btnFilterPending.setAttribute('aria-pressed', String(mode === 'pending'));
+  btnFilterReady.setAttribute('aria-pressed', String(mode === 'updated'));
+  renderCurrentView();
+}
+
+function setC2dFilter(mode) {
+  c2dFilter = mode;
+  if (btnFilterC2dAll) {
+    btnFilterC2dAll.classList.toggle('active', mode === 'all');
+    btnFilterC2dAll.setAttribute('aria-pressed', String(mode === 'all'));
+  }
+  if (btnFilterC2dYes) {
+    btnFilterC2dYes.classList.toggle('active', mode === 'with_c2d');
+    btnFilterC2dYes.setAttribute('aria-pressed', String(mode === 'with_c2d'));
+  }
+  if (btnFilterC2dNo) {
+    btnFilterC2dNo.classList.toggle('active', mode === 'missing_c2d');
+    btnFilterC2dNo.setAttribute('aria-pressed', String(mode === 'missing_c2d'));
+  }
   renderCurrentView();
 }
 
@@ -144,11 +214,15 @@ async function fetchCollections() {
 
     const totalPending = data.pending_designs_count ?? 0;
     const totalReady = data.updated_designs_count ?? 0;
+    const totalWithC2d = data.with_c2d_designs_count ?? 0;
+    const totalMissingC2d = data.missing_c2d_designs_count ?? 0;
 
     statFolders.textContent = `Carpetas: ${data.total_folders}`;
     statDesigns.textContent = `Diseños: ${data.total_designs}`;
     statPending.textContent = `🔴 Faltan: ${totalPending}`;
     statReady.textContent = `🟢 Listos: ${totalReady}`;
+    if (statWithC2d) statWithC2d.textContent = `📐 Con .c2d: ${totalWithC2d}`;
+    if (statMissingC2d) statMissingC2d.textContent = `⚠️ Sin .c2d: ${totalMissingC2d}`;
     ignoredCount.textContent = data.ignored_folders_count ?? 0;
 
     countFilterAll.textContent = totalPending + totalReady;
@@ -195,13 +269,18 @@ function getFilteredDesignsForFolder(folder) {
     if (statusFilter === 'pending' && d.is_updated) return false;
     if (statusFilter === 'updated' && !d.is_updated) return false;
 
+    const hasC2d = Boolean(d.has_c2d);
+    if (c2dFilter === 'with_c2d' && !hasC2d) return false;
+    if (c2dFilter === 'missing_c2d' && hasC2d) return false;
+
     if (q) {
       const mFolder = folder.name.toLowerCase().includes(q);
       const mName = d.name.toLowerCase().includes(q);
       const mBroca = (d.available_brocas || []).some(b => b.toLowerCase().includes(q));
       const mDim = (d.available_dimensions || []).some(dm => dm.toLowerCase().includes(q));
       const mFile = (d.variants || []).some(fi => fi.name.toLowerCase().includes(q));
-      if (!(mFolder || mName || mBroca || mDim || mFile)) return false;
+      const mC2d = (d.c2d_files || []).some(fn => fn.toLowerCase().includes(q));
+      if (!(mFolder || mName || mBroca || mDim || mFile || mC2d)) return false;
     }
     return true;
   });
@@ -220,8 +299,10 @@ function renderCurrentView() {
   }
 
   let statusLabel = '';
-  if (statusFilter === 'pending') statusLabel = ' · 🔴 Solo Faltantes de Imagen';
-  if (statusFilter === 'updated') statusLabel = ' · 🟢 Solo Listos con Foto Real';
+  if (statusFilter === 'pending') statusLabel += ' · 🔴 Solo Faltantes de Imagen';
+  if (statusFilter === 'updated') statusLabel += ' · 🟢 Solo Listos con Foto Real';
+  if (c2dFilter === 'with_c2d') statusLabel += ' · 📐 Solo con .c2d';
+  if (c2dFilter === 'missing_c2d') statusLabel += ' · ⚠️ Solo sin .c2d';
 
   currentCollectionTitle.textContent = (showOnlyIgnored
     ? `Carpetas Descartadas de ${currentCol.title}`
@@ -231,6 +312,8 @@ function renderCurrentView() {
   let colAll = 0;
   let colPending = 0;
   let colReady = 0;
+  let colWithC2d = 0;
+  let colMissingC2d = 0;
   currentCol.folders.forEach(f => {
     if (showOnlyIgnored ? !f.is_ignored : f.is_ignored) return;
     (f.designs || []).forEach(d => {
@@ -238,11 +321,16 @@ function renderCurrentView() {
       colAll++;
       if (d.is_updated) colReady++;
       else colPending++;
+      if (d.has_c2d) colWithC2d++;
+      else colMissingC2d++;
     });
   });
   countFilterAll.textContent = colAll;
   countFilterPending.textContent = colPending;
   countFilterReady.textContent = colReady;
+  if (countC2dAll) countC2dAll.textContent = colAll;
+  if (countC2dYes) countC2dYes.textContent = colWithC2d;
+  if (countC2dNo) countC2dNo.textContent = colMissingC2d;
 
   const folders = currentCol.folders.filter(f => {
     if (showOnlyIgnored ? !f.is_ignored : f.is_ignored) return false;
@@ -255,6 +343,8 @@ function renderCurrentView() {
 
   if (folders.length === 0) {
     let emptyMsg = 'No se encontraron carpetas con esos criterios.';
+    if (c2dFilter === 'with_c2d') emptyMsg = 'No hay diseños con archivo .c2d en esta colección o con el filtro actual.';
+    if (c2dFilter === 'missing_c2d') emptyMsg = '🎉 Todos los diseños mostrados ya cuentan con archivo .c2d en su carpeta.';
     if (statusFilter === 'pending') emptyMsg = '🎉 ¡Excelente! No falta ninguna imagen real en esta colección.';
     if (showOnlyIgnored) emptyMsg = 'No hay carpetas descartadas aquí.';
     foldersList.innerHTML = `
@@ -270,10 +360,12 @@ function renderCurrentView() {
 
   folders.forEach(folder => {
     const matchingDesigns = getFilteredDesignsForFolder(folder);
-    const isOpen = openFolders.has(folder.folder_id) || Boolean(searchQuery) || statusFilter !== 'all';
+    const isOpen = openFolders.has(folder.folder_id) || Boolean(searchQuery) || statusFilter !== 'all' || c2dFilter !== 'all';
 
     const readyInFolder = Number((folder.designs || []).filter(d => !d.is_ignored && d.is_updated).length);
     const pendingInFolder = Number((folder.designs || []).filter(d => !d.is_ignored && !d.is_updated).length);
+    const withC2dInFolder = Number((folder.designs || []).filter(d => !d.is_ignored && d.has_c2d).length);
+    const missingC2dInFolder = Number((folder.designs || []).filter(d => !d.is_ignored && !d.has_c2d).length);
     const safeFolderId = escapeHtml(folder.folder_id);
 
     const wrapper = document.createElement('div');
@@ -293,6 +385,8 @@ function renderCurrentView() {
           <div class="folder-progress-badges">
             <span class="badge-ready-count">🟢 ${Number(readyInFolder)} Listo(s)</span>
             <span class="badge-pending-count">🔴 ${Number(pendingInFolder)} Falta(n)</span>
+            <span class="badge-c2d-ok">📐 ${Number(withC2dInFolder)} con .c2d</span>
+            <span class="badge-c2d-missing">⚠️ ${Number(missingC2dInFolder)} sin .c2d</span>
           </div>
         </div>
       </div>
@@ -437,12 +531,35 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
       ? `<span class="status-pill-ready">🟢 LISTO · IMAGEN REAL ACTUALIZADA</span>`
       : `<span class="status-pill-pending">🔴 FALTA ACTUALIZAR IMAGEN REAL</span>`;
 
+    const c2dFilesList = design.c2d_files || [];
+    const c2dCount = Number(design.c2d_count ?? c2dFilesList.length) || 0;
+    const hasC2d = Boolean(design.has_c2d);
+    const c2dTooltip = hasC2d
+      ? `Archivo(s) .c2d en carpeta: ${c2dFilesList.join(', ')}`
+      : 'No hay archivo .c2d en la carpeta de este diseño';
+    const c2dBanner = hasC2d
+      ? `<span class="c2d-pill c2d-pill-present" title="${escapeHtml(c2dTooltip)}">📐 .c2d EN CARPETA (${c2dCount})</span>`
+      : `<span class="c2d-pill c2d-pill-missing" title="${escapeHtml(c2dTooltip)}">⚠️ SIN .c2d EN CARPETA</span>`;
+
+    const ncCount = Number(design.nc_count ?? (design.variants || []).filter(v => v.has_gcode).length) || 0;
+    const hasNc = Boolean(design.has_nc ?? ncCount > 0);
+    const readinessStrip = `
+      <div class="asset-readiness-row" aria-label="Archivos requeridos del diseño">
+        <span class="asset-badge ${isReady ? 'asset-ok' : 'asset-miss'}">📷 Foto: ${isReady ? 'OK' : 'Falta'}</span>
+        <span class="asset-badge ${hasC2d ? 'asset-ok' : 'asset-miss'}" title="${escapeHtml(c2dTooltip)}">📐 .c2d: ${hasC2d ? `OK (${c2dCount})` : 'Falta'}</span>
+        <span class="asset-badge ${hasNc ? 'asset-ok' : 'asset-miss'}">⚙️ .nc: ${hasNc ? `OK (${ncCount})` : 'Falta'}</span>
+      </div>
+    `;
+
     card.innerHTML = `
       <div class="model-left">
         <input type="checkbox" class="model-checkbox" title="Seleccionar para corte" ${isDesignSelected(design) ? 'checked' : ''} onchange="toggleDesignSelection('${safeDesignId}')">
         <div class="model-details">
           <div class="model-status-banner-row">
-            ${statusBanner}
+            <div class="model-banner-pills">
+              ${statusBanner}
+              ${c2dBanner}
+            </div>
             <button class="btn-status-toggle ${isReady ? 'btn-mark-pending' : 'btn-mark-ready'}"
                     onclick="toggleDesignUpdated('${safeDesignId}', ${!isReady})"
                     title="Cambiar estado visual rojo/verde manualmente">
@@ -457,6 +574,7 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
             </button>
           </div>
 
+          ${readinessStrip}
           ${brocasHtml}
           ${dimsHtml}
 
@@ -470,9 +588,19 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
             </button>
           </div>
 
+          <div class="gcode-telemetry-strip" id="gcode-strip-${safeDesignId}">
+            ${defaultVariant && defaultVariant.has_gcode ? '<span class="gcode-chip gcode-chip-muted">⏳ Leyendo código .nc...</span>' : '<span class="gcode-chip gcode-chip-muted">📐 Archivo CAD (sin G-code)</span>'}
+          </div>
+
           <div class="model-actions-row">
             <button class="btn-primary btn-sm" onclick="openSelectedVariantInUGS('${safeDesignId}')">
               🚀 Abrir con UGS
+            </button>
+            <button class="btn-secondary btn-sm" onclick="openGcodeDetailsModal('${safeDesignId}', 'view')" title="Ver ficha técnica completa y código .nc del archivo seleccionado">
+              📊 Detalle .nc
+            </button>
+            <button class="btn-secondary btn-sm" onclick="openGcodeDetailsModal('${safeDesignId}', 'edit')" title="Editar medidas, profundidad Z, RPM, avance y vueltas del archivo .nc">
+              ✏️ Editar .nc
             </button>
             <button class="btn-secondary btn-sm" onclick="triggerScreenCapture('${safeDesignId}')" title="Tomar captura y asignar imagen real">
               📸 Capturar / Pegar
@@ -495,6 +623,9 @@ function renderFolderDesigns(folder, container, prefilteredDesigns) {
     `;
 
     container.appendChild(card);
+    if (defaultVariant && defaultVariant.path && defaultVariant.has_gcode) {
+      loadGcodeTelemetryForCard(design.id, defaultVariant.path);
+    }
   });
 }
 
@@ -716,6 +847,778 @@ function changeDesignPreview(designId, selectEl) {
     box.replaceChildren(img, tag);
     if (hintEl) hintEl.textContent = 'Solo vector G-code (Falta foto real)';
   }
+
+  if (filePath) {
+    loadGcodeTelemetryForCard(designId, filePath);
+  }
+}
+
+async function fetchGcodeInfo(filePath) {
+  if (!filePath) return null;
+  if (gcodeInfoCache.has(filePath)) return gcodeInfoCache.get(filePath);
+  if (gcodePendingRequests.has(filePath)) return gcodePendingRequests.get(filePath);
+
+  const reqPromise = (async () => {
+    try {
+      const res = await fetch(`/api/gcode-info?path=${encodeURIComponent(filePath)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      gcodeInfoCache.set(filePath, data);
+      return data;
+    } catch (e) {
+      return null;
+    } finally {
+      gcodePendingRequests.delete(filePath);
+    }
+  })();
+
+  gcodePendingRequests.set(filePath, reqPromise);
+  return reqPromise;
+}
+
+function renderGcodeTelemetryStrip(stripEl, info) {
+  if (!stripEl) return;
+  if (!info) {
+    stripEl.innerHTML = '<span class="gcode-chip gcode-chip-muted">⚠️ No se pudo leer el archivo .nc</span>';
+    return;
+  }
+  if (!info.supported) {
+    stripEl.innerHTML = `<span class="gcode-chip gcode-chip-muted">📐 ${escapeHtml(info.ext || 'CAD')} · Abre Detalle o UGS</span>`;
+    return;
+  }
+
+  const chips = [];
+  if (info.z_max_depth_mm > 0) {
+    chips.push(`<span class="gcode-chip gcode-chip-z" title="Profundidad máxima en Z">⬇️ Z máx: ${escapeHtml(info.z_max_depth_mm)} mm</span>`);
+  }
+  if (info.contour_label && info.contour_label !== 'No determinado') {
+    chips.push(`<span class="gcode-chip gcode-chip-dim" title="Ancho × Alto aproximado del contorno cortado">📐 Contorno: ${escapeHtml(info.contour_label)}</span>`);
+  }
+  if (info.outer_passes > 0 || (info.stepdown_label && info.stepdown_label !== 'No determinado')) {
+    const passText = info.outer_passes > 0 ? `${info.outer_passes} vuelta(s)` : `${info.z_levels_count} niveles Z`;
+    const stepText = info.stepdown_label && info.stepdown_label !== 'No determinado' ? ` (${info.stepdown_label})` : '';
+    chips.push(`<span class="gcode-chip gcode-chip-passes" title="Pasadas exteriores y profundidad por pasada">🔁 ${escapeHtml(passText + stepText)}</span>`);
+  }
+  const spindleTxt = [info.spindle_code || '', info.rpm_label && info.rpm_label !== 'No especificado' ? info.rpm_label : ''].filter(Boolean).join(' · ');
+  if (spindleTxt) {
+    const dirHint = info.spindle_direction ? ` (${info.spindle_direction})` : '';
+    chips.push(`<span class="gcode-chip gcode-chip-spindle" title="Husillo y revoluciones${escapeHtml(dirHint)}">🌀 ${escapeHtml(spindleTxt)}</span>`);
+  }
+  if (info.cut_feed_label && info.cut_feed_label !== 'No especificado') {
+    chips.push(`<span class="gcode-chip gcode-chip-feed" title="Velocidad de avance de corte F">⚡ Avance: ${escapeHtml(info.cut_feed_label)}</span>`);
+  }
+  if (info.contour_direction_short && info.contour_direction_short !== 'No determinado') {
+    chips.push(`<span class="gcode-chip" title="Sentido de recorrido del contorno exterior">🧭 ${escapeHtml(info.contour_direction_short)}</span>`);
+  }
+  if (info.est_time_min > 0) {
+    chips.push(`<span class="gcode-chip gcode-chip-muted" title="Tiempo estimado de máquina">⏱️ ~${escapeHtml(info.est_time_label)}</span>`);
+  }
+
+  stripEl.innerHTML = chips.length > 0
+    ? chips.join('')
+    : '<span class="gcode-chip gcode-chip-muted">Sin parámetros de corte detectados</span>';
+}
+
+async function loadGcodeTelemetryForCard(designId, filePath) {
+  const stripEl = document.getElementById(`gcode-strip-${designId}`);
+  if (!stripEl || !filePath) return;
+
+  if (!gcodeInfoCache.has(filePath)) {
+    stripEl.innerHTML = '<span class="gcode-chip gcode-chip-muted">⏳ Analizando G-code...</span>';
+  }
+  const info = await fetchGcodeInfo(filePath);
+  const currentStrip = document.getElementById(`gcode-strip-${designId}`);
+  if (!currentStrip) return;
+
+  const selected = getSelectedVariantMeta(designId);
+  if (selected.filePath && selected.filePath !== filePath) {
+    return;
+  }
+  renderGcodeTelemetryStrip(currentStrip, info);
+}
+
+async function openGcodeDetailsModal(designId, initialTab = 'view') {
+  const meta = getSelectedVariantMeta(designId);
+  if (!meta.filePath || !gcodeModal) {
+    showToast('No hay archivo seleccionado para analizar');
+    return;
+  }
+
+  const design = findDesignById(designId);
+  currentModalContext = {
+    designId,
+    filePath: meta.filePath,
+    fileName: meta.fileName || meta.filePath.split(/[/\\]/).pop(),
+  };
+  currentModalTab = initialTab === 'edit' ? 'edit' : 'view';
+  updateGcodeTabButtons();
+
+  gcodeModalTitle.textContent = design ? `Ficha Técnica · ${design.name}` : 'Ficha Técnica G-code';
+  gcodeModalSubtitle.textContent = currentModalContext.fileName;
+  gcodeModalBody.innerHTML = '<p style="color:var(--text-muted);">Analizando archivo G-code...</p>';
+  currentModalGcodeInfo = null;
+
+  if (!gcodeModal.open) {
+    gcodeModal.showModal();
+  }
+
+  const info = await fetchGcodeInfo(meta.filePath);
+  currentModalGcodeInfo = info;
+
+  if (!info) {
+    gcodeModalBody.innerHTML = '<p style="color:#f87171;">No se pudo obtener la información técnica de este archivo.</p>';
+    return;
+  }
+
+  renderCurrentGcodeModalContent();
+}
+
+function updateGcodeTabButtons() {
+  const isEdit = currentModalTab === 'edit';
+  if (btnGcodeTabView) {
+    btnGcodeTabView.classList.toggle('active', !isEdit);
+    btnGcodeTabView.setAttribute('aria-pressed', String(!isEdit));
+  }
+  if (btnGcodeTabEdit) {
+    btnGcodeTabEdit.classList.toggle('active', isEdit);
+    btnGcodeTabEdit.setAttribute('aria-pressed', String(isEdit));
+  }
+}
+
+function switchGcodeModalTab(tab) {
+  currentModalTab = tab === 'edit' ? 'edit' : 'view';
+  updateGcodeTabButtons();
+  renderCurrentGcodeModalContent();
+}
+
+function renderCurrentGcodeModalContent() {
+  const info = currentModalGcodeInfo;
+  if (!info) return;
+
+  if (!info.supported) {
+    gcodeModalBody.innerHTML = `
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Formato del archivo</span>
+        <span class="gcode-stat-value">${escapeHtml((info.ext || '').toUpperCase() || 'DESCONOCIDO')}</span>
+        <span class="gcode-stat-sub">${escapeHtml(info.message || 'Formato no textual; abre en UGS o software CAD.')}</span>
+      </div>
+    `;
+    return;
+  }
+
+  if (currentModalTab === 'edit') {
+    renderGcodeEditForm(info);
+  } else {
+    renderGcodeViewBody(info);
+  }
+}
+
+function renderGcodeViewBody(info) {
+  const bboxTxt = info.bbox
+    ? `X: ${info.bbox.min_x}..${info.bbox.max_x} mm | Y: ${info.bbox.min_y}..${info.bbox.max_y} mm`
+    : 'Sin límites XY';
+
+  const toolsTxt = (info.tools && info.tools.length) ? info.tools.join(', ') : 'No declarada';
+  const zSafeTxt = info.safe_z_mm !== null && info.safe_z_mm !== undefined ? `Z seguro: +${info.safe_z_mm} mm` : 'Z seguro: N/D';
+  const zLevelsHtml = (info.z_levels && info.z_levels.length)
+    ? info.z_levels.map(z => `<span class="gcode-z-pill">${escapeHtml(z)} mm</span>`).join('')
+    : '<span style="color:var(--text-dim); font-size:0.8rem;">Sin bajadas negativas en Z</span>';
+
+  const commentsHtml = (info.comments && info.comments.length)
+    ? `<div class="gcode-z-levels">${info.comments.map(c => `<span class="gcode-chip">${escapeHtml(c)}</span>`).join('')}</div>`
+    : '<span style="color:var(--text-dim); font-size:0.8rem;">Sin comentarios en encabezado</span>';
+
+  gcodeModalBody.innerHTML = `
+    <div class="gcode-metrics-grid">
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Contorno (Ancho × Alto)</span>
+        <span class="gcode-stat-value">${escapeHtml(info.contour_label)}</span>
+        <span class="gcode-stat-sub">${escapeHtml(bboxTxt)}</span>
+      </div>
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Profundidad Máxima Z</span>
+        <span class="gcode-stat-value">${escapeHtml(info.z_max_depth_mm)} mm</span>
+        <span class="gcode-stat-sub">Z mín: ${escapeHtml(info.min_z_mm)} mm · ${escapeHtml(zSafeTxt)}</span>
+      </div>
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Vueltas y Pasada</span>
+        <span class="gcode-stat-value">${escapeHtml(info.outer_passes)} vuelta(s) cont. ext.</span>
+        <span class="gcode-stat-sub">${escapeHtml(info.stepdown_label)} · ${escapeHtml(info.closed_loops_count)} bucles · ${escapeHtml(info.z_entries_count)} entradas Z</span>
+      </div>
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Broca / Husillo & RPM</span>
+        <span class="gcode-stat-value">${escapeHtml(info.spindle_direction)}</span>
+        <span class="gcode-stat-sub">Velocidad: ${escapeHtml(info.rpm_label)} · Herramienta: ${escapeHtml(toolsTxt)}</span>
+      </div>
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Sentido Recorrido Contorno</span>
+        <span class="gcode-stat-value">${escapeHtml(info.contour_direction)}</span>
+        <span class="gcode-stat-sub">CW: ${escapeHtml(info.cw_loops)} bucles · CCW: ${escapeHtml(info.ccw_loops)} bucles</span>
+      </div>
+      <div class="gcode-stat-box">
+        <span class="gcode-stat-label">Avance y Tiempo Estimado</span>
+        <span class="gcode-stat-value">${escapeHtml(info.cut_feed_label)}</span>
+        <span class="gcode-stat-sub">Bajada Z: ${escapeHtml(info.plunge_feed_label)} · Corte: ${escapeHtml(info.cut_distance_m)} m (~${escapeHtml(info.est_time_label)})</span>
+      </div>
+    </div>
+
+    <div>
+      <div class="gcode-section-heading">Niveles de Profundidad en Z (${escapeHtml(info.z_levels_count)})</div>
+      <div class="gcode-z-levels">${zLevelsHtml}</div>
+    </div>
+
+    <div>
+      <div class="gcode-section-heading">Metadatos y Comentarios (${escapeHtml(info.units)} · ${escapeHtml(info.coord_mode)} · ${escapeHtml(info.total_lines)} líneas)</div>
+      ${commentsHtml}
+    </div>
+
+    <div>
+      <div class="gcode-section-heading">Inicio del Código G (primeras líneas)</div>
+      <pre class="gcode-code-pre" id="gcodePreviewHeadPre"></pre>
+    </div>
+
+    ${info.preview_tail ? `
+      <div>
+        <div class="gcode-section-heading">Final del Código G (últimas líneas)</div>
+        <pre class="gcode-code-pre" id="gcodePreviewTailPre"></pre>
+      </div>
+    ` : ''}
+  `;
+
+  const headPre = document.getElementById('gcodePreviewHeadPre');
+  if (headPre) headPre.textContent = info.preview_head || '';
+  const tailPre = document.getElementById('gcodePreviewTailPre');
+  if (tailPre) tailPre.textContent = info.preview_tail || '';
+}
+
+function renderGcodeEditForm(info) {
+  gcodePassesEditMode = 'keep';
+  const curW = info.width_mm > 0 ? info.width_mm : '';
+  const curH = info.height_mm > 0 ? info.height_mm : '';
+  const curZ = info.z_max_depth_mm > 0 ? info.z_max_depth_mm : '';
+  const curSafeZ = info.safe_z_mm !== null && info.safe_z_mm !== undefined ? info.safe_z_mm : '';
+  const curPasses = info.outer_passes > 0 ? info.outer_passes : '';
+  const curStep = info.stepdown_mm > 0 ? info.stepdown_mm : '';
+  const curRpm = info.rpm_max ? Math.round(info.rpm_max) : '';
+  const curSpindle = info.spindle_code === 'M4' ? 'M4' : 'M3';
+  const curCutFeed = (info.cut_feeds && info.cut_feeds.length) ? info.cut_feeds[info.cut_feeds.length - 1] : '';
+  const curPlungeFeed = (info.plunge_feeds && info.plunge_feeds.length) ? info.plunge_feeds[0] : '';
+  const hasGeomLock = Boolean(info.has_arcs || info.has_incremental || info.saw_g20);
+  const defaultCopyStem = (currentModalContext?.fileName || 'diseno.nc').replace(/(\.[^.]+)$/, '_editado$1');
+
+  gcodeModalBody.innerHTML = `
+    ${hasGeomLock ? '<div class="gcode-warn-box">⚠️ Este archivo usa arcos G2/G3, modo incremental G91 o pulgadas G20. Solo habilitado editar RPM, sentido de broca, avance o Z seguro.</div>' : ''}
+    <form id="gcodeEditForm" class="gcode-edit-form" method="POST" action="/api/gcode-edit" novalidate>
+      <fieldset class="gcode-fieldset">
+        <legend>Medidas de Contorno y Profundidad Z</legend>
+        <div class="gcode-form-grid">
+          <div class="gcode-form-group">
+            <label for="editWidthMm">Ancho X aprox. (mm)</label>
+            <input type="number" id="editWidthMm" name="width_mm" step="0.1" min="2" max="2000" value="${escapeHtml(curW)}" ${hasGeomLock ? 'disabled' : 'required'} aria-describedby="editWidthHint" data-error="editWidthErr">
+            <span id="editWidthErr" class="gcode-field-error">❌ Ingresa un ancho válido entre 2 y 2000 mm.</span>
+            <span id="editWidthHint" class="gcode-field-hint">Original: ${escapeHtml(curW || 'N/D')} mm</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editHeightMm">Alto Y aprox. (mm)</label>
+            <input type="number" id="editHeightMm" name="height_mm" step="0.1" min="2" max="2000" value="${escapeHtml(curH)}" ${hasGeomLock ? 'disabled' : 'required'} aria-describedby="editHeightHint" data-error="editHeightErr">
+            <span id="editHeightErr" class="gcode-field-error">❌ Ingresa un alto válido entre 2 y 2000 mm.</span>
+            <span id="editHeightHint" class="gcode-field-hint">Original: ${escapeHtml(curH || 'N/D')} mm</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editZMaxMm">Profundidad máxima Z (mm)</label>
+            <input type="number" id="editZMaxMm" name="z_max_depth_mm" step="0.05" min="0.1" max="50" value="${escapeHtml(curZ)}" ${hasGeomLock ? 'disabled' : 'required'} aria-describedby="editZMaxHint" data-error="editZMaxErr">
+            <span id="editZMaxErr" class="gcode-field-error">❌ La profundidad Z debe estar entre 0.1 y 50 mm.</span>
+            <span id="editZMaxHint" class="gcode-field-hint">Corte total hacia -Z (ej: 6.5 mm).</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editSafeZMm">Z seguro de retracción (mm)</label>
+            <input type="number" id="editSafeZMm" name="safe_z_mm" step="0.1" min="0.5" max="80" value="${escapeHtml(curSafeZ)}" aria-describedby="editSafeZHint" data-error="editSafeZErr">
+            <span id="editSafeZErr" class="gcode-field-error">❌ Z seguro debe estar entre 0.5 y 80 mm.</span>
+            <span id="editSafeZHint" class="gcode-field-hint">Altura al desplazarse rápido G0.</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editOuterPasses">Vueltas contorno exterior</label>
+            <input type="number" id="editOuterPasses" name="outer_passes" step="1" min="1" max="40" value="${escapeHtml(curPasses)}" ${hasGeomLock ? 'disabled' : ''} aria-describedby="editPassesHint" data-error="editPassesErr">
+            <span id="editPassesErr" class="gcode-field-error">❌ Vueltas debe ser entero entre 1 y 40.</span>
+            <span id="editPassesHint" class="gcode-field-hint">Calcula paso uniforme en Z máx.</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editStepdownMm">Profundidad por pasada (mm)</label>
+            <input type="number" id="editStepdownMm" name="stepdown_mm" step="0.05" min="0.1" max="20" value="${escapeHtml(curStep)}" ${hasGeomLock ? 'disabled' : ''} aria-describedby="editStepHint" data-error="editStepErr">
+            <span id="editStepErr" class="gcode-field-error">❌ Paso por pasada debe estar entre 0.1 y 20 mm.</span>
+            <span id="editStepHint" class="gcode-field-hint">Si editas este campo, recalcula el N° de vueltas.</span>
+          </div>
+        </div>
+        <div class="gcode-inline-choice" style="margin-top:8px;">
+          <input type="checkbox" id="editKeepRatio" name="keep_ratio" checked ${hasGeomLock ? 'disabled' : ''}>
+          <label for="editKeepRatio">🔒 Mantener proporción Ancho / Alto al escalar</label>
+        </div>
+      </fieldset>
+
+      <fieldset class="gcode-fieldset">
+        <legend>Broca, Husillo y Velocidades</legend>
+        <div class="gcode-form-grid">
+          <div class="gcode-form-group">
+            <label for="editRpm">Velocidad husillo (RPM)</label>
+            <input type="number" id="editRpm" name="rpm" step="100" min="1000" max="40000" value="${escapeHtml(curRpm)}" aria-describedby="editRpmHint" data-error="editRpmErr">
+            <span id="editRpmErr" class="gcode-field-error">❌ RPM debe estar entre 1000 y 40000.</span>
+            <span id="editRpmHint" class="gcode-field-hint">Comando S (ej: 20000).</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editCutFeed">Velocidad avance corte XY (mm/min)</label>
+            <input type="number" id="editCutFeed" name="cut_feed_mm_min" step="5" min="10" max="15000" value="${escapeHtml(curCutFeed)}" aria-describedby="editCutFeedHint" data-error="editCutFeedErr">
+            <span id="editCutFeedErr" class="gcode-field-error">❌ Avance de corte debe estar entre 10 y 15000 mm/min.</span>
+            <span id="editCutFeedHint" class="gcode-field-hint">Avance modal F durante corte XY.</span>
+          </div>
+          <div class="gcode-form-group">
+            <label for="editPlungeFeed">Velocidad bajada Z (mm/min)</label>
+            <input type="number" id="editPlungeFeed" name="plunge_feed_mm_min" step="5" min="10" max="10000" value="${escapeHtml(curPlungeFeed)}" aria-describedby="editPlungeFeedHint" data-error="editPlungeFeedErr">
+            <span id="editPlungeFeedErr" class="gcode-field-error">❌ Bajada Z debe estar entre 10 y 10000 mm/min.</span>
+            <span id="editPlungeFeedHint" class="gcode-field-hint">Mantiene segura la inmersión vertical.</span>
+          </div>
+        </div>
+        <div class="gcode-form-group" style="margin-top:12px;">
+          <span style="font-size:0.82rem; font-weight:600; color:#e2e8f0;">Sentido de giro de la broca (husillo):</span>
+          <div class="gcode-radio-stack">
+            <div class="gcode-inline-choice">
+              <input type="radio" id="spindleM3" name="spindle_code" value="M3" ${curSpindle === 'M3' ? 'checked' : ''}>
+              <label for="spindleM3">M3 · Horario CW (estándar)</label>
+            </div>
+            <div class="gcode-inline-choice">
+              <input type="radio" id="spindleM4" name="spindle_code" value="M4" ${curSpindle === 'M4' ? 'checked' : ''}>
+              <label for="spindleM4">M4 · Antihorario CCW</label>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="gcode-fieldset">
+        <legend>Sentido del Contorno y Modo de Guardado</legend>
+        <div class="gcode-form-group">
+          <span style="font-size:0.82rem; font-weight:600; color:#e2e8f0;">Sentido recorrido contorno exterior:</span>
+          <div class="gcode-radio-stack">
+            <div class="gcode-inline-choice">
+              <input type="radio" id="dirKeep" name="contour_direction" value="" checked ${hasGeomLock ? 'disabled' : ''}>
+              <label for="dirKeep">Sin cambiar (${escapeHtml(info.contour_direction_short || 'actual')})</label>
+            </div>
+            <div class="gcode-inline-choice">
+              <input type="radio" id="dirCCW" name="contour_direction" value="CCW" ${hasGeomLock ? 'disabled' : ''}>
+              <label for="dirCCW">CCW · Antihorario (Convencional ext.)</label>
+            </div>
+            <div class="gcode-inline-choice">
+              <input type="radio" id="dirCW" name="contour_direction" value="CW" ${hasGeomLock ? 'disabled' : ''}>
+              <label for="dirCW">CW · Horario (Climb ext.)</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="gcode-form-group" style="margin-top:12px;">
+          <span style="font-size:0.82rem; font-weight:600; color:#e2e8f0;">Guardado en disco:</span>
+          <div class="gcode-radio-stack">
+            <div class="gcode-inline-choice">
+              <input type="radio" id="saveOverwrite" name="save_mode" value="overwrite" checked>
+              <label for="saveOverwrite">Sobrescribir original (crea respaldo previo en .backups/)</label>
+            </div>
+            <div class="gcode-inline-choice">
+              <input type="radio" id="saveCopy" name="save_mode" value="copy">
+              <label for="saveCopy">Guardar como copia nueva (.nc)</label>
+            </div>
+          </div>
+        </div>
+
+        <div id="copyNameWrap" class="gcode-form-group" style="display:none; margin-top:10px;">
+          <label for="editCopyName">Nombre del archivo nuevo (con o sin .nc)</label>
+          <input type="text" id="editCopyName" name="copy_name" value="${escapeHtml(defaultCopyStem)}" pattern="[^\\\\/:*?&quot;&lt;&gt;|]+" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" data-error="editCopyErr">
+          <span id="editCopyErr" class="gcode-field-error">❌ Nombre inválido; no uses / \\ : * ? " &lt; &gt; |.</span>
+        </div>
+      </fieldset>
+
+      <div id="gcodeDiffPreview"></div>
+
+      <div class="gcode-edit-actions">
+        <button type="button" id="btnPreviewGcodeEdits" class="btn-secondary">👁️ Vista Previa (Sin guardar)</button>
+        <button type="submit" id="btnSaveGcodeEdits" class="btn-success">💾 Guardar Cambios en .nc</button>
+      </div>
+    </form>
+  `;
+
+  setupGcodeEditFormHandlers(info);
+}
+
+function setupGcodeEditFormHandlers(origInfo) {
+  const form = document.getElementById('gcodeEditForm');
+  if (!form) return;
+
+  const wIn = document.getElementById('editWidthMm');
+  const hIn = document.getElementById('editHeightMm');
+  const ratioChk = document.getElementById('editKeepRatio');
+  const zIn = document.getElementById('editZMaxMm');
+  const passesIn = document.getElementById('editOuterPasses');
+  const stepIn = document.getElementById('editStepdownMm');
+  const passesHint = document.getElementById('editPassesHint');
+  const stepHint = document.getElementById('editStepHint');
+  const saveCopyRadio = document.getElementById('saveCopy');
+  const saveOverRadio = document.getElementById('saveOverwrite');
+  const copyWrap = document.getElementById('copyNameWrap');
+  const copyNameIn = document.getElementById('editCopyName');
+  const btnPreview = document.getElementById('btnPreviewGcodeEdits');
+
+  const aspectRatio = (origInfo.width_mm > 0 && origInfo.height_mm > 0)
+    ? (origInfo.width_mm / origInfo.height_mm)
+    : null;
+
+  if (wIn && hIn && ratioChk) {
+    wIn.addEventListener('input', () => {
+      if (ratioChk.checked && aspectRatio && parseFloat(wIn.value) > 0) {
+        hIn.value = (parseFloat(wIn.value) / aspectRatio).toFixed(1);
+      }
+    });
+    hIn.addEventListener('input', () => {
+      if (ratioChk.checked && aspectRatio && parseFloat(hIn.value) > 0) {
+        wIn.value = (parseFloat(hIn.value) * aspectRatio).toFixed(1);
+      }
+    });
+  }
+
+  const syncPassHints = () => {
+    const zVal = parseFloat(zIn?.value || origInfo.z_max_depth_mm || 0);
+    if (gcodePassesEditMode === 'passes' && passesIn && zVal > 0) {
+      const pVal = parseInt(passesIn.value, 10);
+      if (pVal > 0) {
+        const calcStep = (zVal / pVal).toFixed(2);
+        if (stepIn) stepIn.value = calcStep;
+        if (passesHint) passesHint.textContent = `Aplicará ${pVal} vuelta(s) de ~${calcStep} mm`;
+      }
+    } else if (gcodePassesEditMode === 'stepdown' && stepIn && zVal > 0) {
+      const sVal = parseFloat(stepIn.value);
+      if (sVal > 0) {
+        const calcP = Math.max(1, Math.ceil(zVal / sVal - 1e-6));
+        if (passesIn) passesIn.value = String(calcP);
+        if (stepHint) stepHint.textContent = `Recalculará ${calcP} vuelta(s) para ${zVal} mm`;
+      }
+    }
+  };
+
+  if (passesIn) {
+    passesIn.addEventListener('input', () => {
+      gcodePassesEditMode = 'passes';
+      syncPassHints();
+    });
+  }
+  if (stepIn) {
+    stepIn.addEventListener('input', () => {
+      gcodePassesEditMode = 'stepdown';
+      syncPassHints();
+    });
+  }
+  if (zIn) {
+    zIn.addEventListener('input', syncPassHints);
+  }
+
+  const toggleCopyInput = () => {
+    const isCopy = Boolean(saveCopyRadio && saveCopyRadio.checked);
+    if (copyWrap) copyWrap.style.display = isCopy ? 'flex' : 'none';
+    if (copyNameIn) copyNameIn.required = isCopy;
+  };
+  if (saveCopyRadio) saveCopyRadio.addEventListener('change', toggleCopyInput);
+  if (saveOverRadio) saveOverRadio.addEventListener('change', toggleCopyInput);
+
+  initFormInteractionValidation(form);
+
+  if (btnPreview) {
+    btnPreview.addEventListener('click', () => handleGcodeEditSubmit(origInfo, true));
+  }
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleGcodeEditSubmit(origInfo, false);
+  });
+}
+
+const _fallbackDirtyMap = new WeakMap();
+let _announceTimer;
+let _announcedField;
+
+function _linkErrorId(el, show) {
+  const errId = el.dataset?.error;
+  if (!errId) return;
+  const ids = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== errId);
+  if (show) ids.push(errId);
+  if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+  else el.removeAttribute('aria-describedby');
+}
+
+function _announceFieldError(el) {
+  if (!gcodeFormAnnouncer || !el.dataset?.error) return;
+  const errEl = document.getElementById(el.dataset.error);
+  if (!errEl) return;
+  const lbl = el.labels?.[0] ? `${el.labels[0].textContent.trim()}: ` : '';
+  clearTimeout(_announceTimer);
+  gcodeFormAnnouncer.textContent = '';
+  _announcedField = el;
+  _announceTimer = setTimeout(() => {
+    gcodeFormAnnouncer.textContent = lbl + errEl.textContent.replace(/\s+/g, ' ').trim();
+  }, 500);
+}
+
+function initFormInteractionValidation(form) {
+  const supportsUserInvalid = typeof CSS !== 'undefined' && CSS.supports('selector(:user-invalid)');
+  const flagged = new WeakSet();
+  const announced = new WeakSet();
+
+  const updateControl = (el, announce) => {
+    if (!el.matches?.('input, select, textarea')) return;
+    const isValid = el.validity.valid;
+    const isUserInvalid = supportsUserInvalid ? el.matches(':user-invalid') : !isValid;
+
+    if (!supportsUserInvalid) {
+      el.classList.toggle('user-invalid-fallback', !isValid);
+    }
+    if (isUserInvalid && !isValid) {
+      el.setAttribute('aria-invalid', 'true');
+      _linkErrorId(el, true);
+      flagged.add(el);
+      if (announce && !announced.has(el)) {
+        _announceFieldError(el);
+        announced.add(el);
+      }
+    } else if (flagged.has(el) || el.getAttribute('aria-invalid') !== 'true') {
+      el.setAttribute('aria-invalid', 'false');
+      _linkErrorId(el, false);
+      flagged.delete(el);
+      announced.delete(el);
+      if (_announcedField === el && gcodeFormAnnouncer) {
+        clearTimeout(_announceTimer);
+        gcodeFormAnnouncer.textContent = '';
+      }
+    }
+  };
+
+  form.querySelectorAll('input, select, textarea').forEach(el => el.setAttribute('aria-invalid', 'false'));
+
+  form.addEventListener('blur', (e) => {
+    const el = e.target;
+    if (!el.checkValidity) return;
+    const st = _fallbackDirtyMap.get(el) || { interacted: false, blurred: false };
+    st.blurred = true;
+    _fallbackDirtyMap.set(el, st);
+    if (supportsUserInvalid || st.interacted) updateControl(el, true);
+  }, true);
+
+  form.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el.checkValidity) return;
+    const st = _fallbackDirtyMap.get(el) || { interacted: false, blurred: false };
+    st.interacted = true;
+    _fallbackDirtyMap.set(el, st);
+    if (supportsUserInvalid || st.blurred) updateControl(el, false);
+  });
+
+  form.addEventListener('change', (e) => {
+    const el = e.target;
+    if (!el.checkValidity) return;
+    _fallbackDirtyMap.set(el, { interacted: true, blurred: true });
+    updateControl(el, true);
+  });
+
+  form.addEventListener('invalid', (e) => {
+    const el = e.target;
+    announced.add(el);
+    _fallbackDirtyMap.set(el, { interacted: true, blurred: true });
+    if (!supportsUserInvalid) el.classList.add('user-invalid-fallback');
+    el.setAttribute('aria-invalid', 'true');
+    _linkErrorId(el, true);
+    flagged.add(el);
+  }, true);
+}
+
+function collectGcodeEditPayload(origInfo, dryRun) {
+  const numVal = (id) => {
+    const el = document.getElementById(id);
+    if (!el || el.disabled || el.value === '') return null;
+    const n = Number(el.value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const approxDiff = (a, b, tol = 0.05) => a !== null && b !== null && b !== undefined && Math.abs(Number(a) - Number(b)) > tol;
+
+  const wVal = numVal('editWidthMm');
+  const hVal = numVal('editHeightMm');
+  const zVal = numVal('editZMaxMm');
+  const safeZVal = numVal('editSafeZMm');
+  const passesVal = numVal('editOuterPasses');
+  const stepVal = numVal('editStepdownMm');
+  const rpmVal = numVal('editRpm');
+  const cutFVal = numVal('editCutFeed');
+  const plungeFVal = numVal('editPlungeFeed');
+
+  const spindleEl = document.querySelector('input[name="spindle_code"]:checked');
+  const dirEl = document.querySelector('input[name="contour_direction"]:checked');
+  const saveModeEl = document.querySelector('input[name="save_mode"]:checked');
+  const copyNameEl = document.getElementById('editCopyName');
+
+  const spindleVal = spindleEl && spindleEl.value !== (origInfo.spindle_code || 'M3') ? spindleEl.value : null;
+  const dirVal = dirEl && !dirEl.disabled && dirEl.value ? dirEl.value : null;
+
+  let sendPasses = null;
+  let sendStepdown = null;
+  if (gcodePassesEditMode === 'passes' && passesVal !== null) {
+    sendPasses = Math.round(passesVal);
+  } else if (gcodePassesEditMode === 'stepdown' && stepVal !== null) {
+    sendStepdown = stepVal;
+  } else if (passesVal !== null && approxDiff(passesVal, origInfo.outer_passes, 0.1)) {
+    sendPasses = Math.round(passesVal);
+  } else if (stepVal !== null && approxDiff(stepVal, origInfo.stepdown_mm, 0.05)) {
+    sendStepdown = stepVal;
+  }
+
+  return {
+    file_path: currentModalContext.filePath,
+    width_mm: approxDiff(wVal, origInfo.width_mm, 0.05) ? wVal : null,
+    height_mm: approxDiff(hVal, origInfo.height_mm, 0.05) ? hVal : null,
+    z_max_depth_mm: approxDiff(zVal, origInfo.z_max_depth_mm, 0.02) ? zVal : null,
+    safe_z_mm: approxDiff(safeZVal, origInfo.safe_z_mm, 0.05) ? safeZVal : null,
+    outer_passes: sendPasses,
+    stepdown_mm: sendStepdown,
+    rpm: approxDiff(rpmVal, origInfo.rpm_max, 0.5) ? rpmVal : null,
+    spindle_code: spindleVal,
+    cut_feed_mm_min: approxDiff(cutFVal, (origInfo.cut_feeds || []).slice(-1)[0], 0.5) ? cutFVal : null,
+    plunge_feed_mm_min: approxDiff(plungeFVal, (origInfo.plunge_feeds || [])[0], 0.5) ? plungeFVal : null,
+    contour_direction: dirVal,
+    dry_run: dryRun,
+    save_mode: saveModeEl ? saveModeEl.value : 'overwrite',
+    copy_name: copyNameEl ? copyNameEl.value.trim() : null,
+  };
+}
+
+async function handleGcodeEditSubmit(origInfo, dryRun) {
+  const form = document.getElementById('gcodeEditForm');
+  const previewBox = document.getElementById('gcodeDiffPreview');
+  const saveBtn = document.getElementById('btnSaveGcodeEdits');
+  const previewBtn = document.getElementById('btnPreviewGcodeEdits');
+  if (!form || !currentModalContext) return;
+
+  if (!form.checkValidity()) {
+    const firstBad = form.querySelector(':invalid');
+    if (firstBad) {
+      firstBad.dispatchEvent(new Event('invalid', { cancelable: true }));
+      firstBad.focus();
+    }
+    if (previewBox) {
+      previewBox.innerHTML = '<div class="gcode-err-box">❌ Corrige los campos marcados en rojo antes de continuar.</div>';
+    }
+    return;
+  }
+
+  const payload = collectGcodeEditPayload(origInfo, dryRun);
+  const hasAnyChange = [
+    payload.width_mm, payload.height_mm, payload.z_max_depth_mm, payload.safe_z_mm,
+    payload.outer_passes, payload.stepdown_mm, payload.rpm, payload.spindle_code,
+    payload.cut_feed_mm_min, payload.plunge_feed_mm_min, payload.contour_direction,
+  ].some(v => v !== null);
+
+  if (!hasAnyChange && (dryRun || payload.save_mode === 'overwrite')) {
+    if (previewBox) {
+      previewBox.innerHTML = '<div class="gcode-warn-box">ℹ️ No modificaste ningún parámetro respecto al archivo actual.</div>';
+    }
+    return;
+  }
+
+  if (saveBtn) saveBtn.disabled = true;
+  if (previewBtn) previewBtn.disabled = true;
+  if (previewBox) {
+    previewBox.innerHTML = `<p style="color:var(--text-muted); font-size:0.84rem;">⏳ ${dryRun ? 'Calculando vista previa y verificando G-code...' : 'Validando, respaldando y guardando .nc...'}</p>`;
+  }
+
+  try {
+    const res = await fetch('/api/gcode-edit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || 'Error al procesar el código .nc');
+    }
+
+    if (dryRun) {
+      const b = data.before;
+      const a = data.after;
+      const warnsHtml = (data.warnings || []).map(w => `<div class="gcode-warn-box">⚠️ ${escapeHtml(w)}</div>`).join('');
+      if (previewBox) {
+        previewBox.innerHTML = `
+          <div class="gcode-diff-panel">
+            <div class="gcode-section-heading" style="margin:0; color:#7dd3fc;">✅ Vista Previa Verificada (sin cambios en disco aún)</div>
+            ${warnsHtml}
+            <table class="gcode-diff-table">
+              <thead><tr><th>Parámetro</th><th>Actual</th><th>Nuevo</th></tr></thead>
+              <tbody>
+                <tr><td>Contorno aprox.</td><td>${escapeHtml(b.contour_label)}</td><td><strong>${escapeHtml(a.contour_label)}</strong></td></tr>
+                <tr><td>Profundidad Z máx</td><td>${escapeHtml(b.z_max_depth_mm)} mm</td><td><strong>${escapeHtml(a.z_max_depth_mm)} mm</strong></td></tr>
+                <tr><td>Vueltas / Paso</td><td>${escapeHtml(b.outer_passes)} · ${escapeHtml(b.stepdown_label)}</td><td><strong>${escapeHtml(a.outer_passes)} · ${escapeHtml(a.stepdown_label)}</strong></td></tr>
+                <tr><td>Broca &amp; RPM</td><td>${escapeHtml(b.spindle_direction)} · ${escapeHtml(b.rpm_label)}</td><td><strong>${escapeHtml(a.spindle_direction)} · ${escapeHtml(a.rpm_label)}</strong></td></tr>
+                <tr><td>Sentido contorno</td><td>${escapeHtml(b.contour_direction_short)}</td><td><strong>${escapeHtml(a.contour_direction_short)}</strong></td></tr>
+                <tr><td>Avances F (corte / bajada)</td><td>${escapeHtml(b.cut_feed_label)} / ${escapeHtml(b.plunge_feed_label)}</td><td><strong>${escapeHtml(a.cut_feed_label)} / ${escapeHtml(a.plunge_feed_label)}</strong></td></tr>
+                <tr><td>Tiempo estimado</td><td>~${escapeHtml(b.est_time_label)}</td><td><strong>~${escapeHtml(a.est_time_label)}</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+    } else {
+      const savedPath = data.saved_path;
+      gcodeInfoCache.set(savedPath, data.after);
+      currentModalGcodeInfo = data.after;
+      const { designId } = currentModalContext;
+
+      if (data.save_mode === 'copy') {
+        showToast(`✅ Copia guardada: ${data.saved_name}`);
+        currentModalContext.filePath = savedPath;
+        currentModalContext.fileName = data.saved_name;
+        gcodeModalSubtitle.textContent = data.saved_name;
+        await fetchCollections();
+      } else {
+        showToast(`✅ .nc actualizado con respaldo en .backups (${data.saved_name})`);
+        const stripEl = document.getElementById(`gcode-strip-${designId}`);
+        if (stripEl) renderGcodeTelemetryStrip(stripEl, data.after);
+        const box = document.getElementById(`thumb-box-${designId}`);
+        if (box) {
+          const img = box.querySelector('img');
+          if (img && img.src.includes('/api/preview-svg')) {
+            img.src = `/api/preview-svg?path=${encodeURIComponent(savedPath)}&t=${Date.now()}`;
+          }
+        }
+      }
+      switchGcodeModalTab('view');
+    }
+  } catch (err) {
+    if (previewBox) {
+      previewBox.innerHTML = `<div class="gcode-err-box">❌ ${escapeHtml(err.message)}</div>`;
+    }
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+    if (previewBtn) previewBtn.disabled = false;
+  }
+}
+
+function copyModalGcodeSpecs() {
+  const info = currentModalGcodeInfo;
+  if (!info || !info.supported) {
+    showToast('Sin datos G-code para copiar');
+    return;
+  }
+  const summary = [
+    `Archivo: ${info.file_name}`,
+    `Contorno aprox: ${info.contour_label}`,
+    `Profundidad Z máx: ${info.z_max_depth_mm} mm (${info.z_levels_count} niveles)`,
+    `Vueltas contorno ext.: ${info.outer_passes} | Profundidad por pasada: ${info.stepdown_label}`,
+    `Husillo: ${info.spindle_direction} | RPM: ${info.rpm_label}`,
+    `Sentido contorno: ${info.contour_direction}`,
+    `Avance corte: ${info.cut_feed_label} | Bajada Z: ${info.plunge_feed_label}`,
+    `Distancia corte: ${info.cut_distance_m} m | Tiempo est.: ${info.est_time_label}`,
+  ].join('\n');
+
+  navigator.clipboard.writeText(summary)
+    .then(() => showToast('📋 Ficha técnica G-code copiada'))
+    .catch(() => showToast('No se pudo copiar al portapapeles'));
 }
 
 function openSelectedVariantInUGS(designId) {
@@ -945,13 +1848,13 @@ function updateCartUI() {
 
   if (count === 0) {
     cartEmptyState.style.display = 'flex';
-    cartItemsList.innerHTML = '';
+    cartItemsList.textContent = '';
     totalPiecesCount.textContent = '0';
     return;
   }
 
   cartEmptyState.style.display = 'none';
-  cartItemsList.innerHTML = '';
+  cartItemsList.textContent = '';
 
   let totalPieces = 0;
   keys.forEach(fileId => {
@@ -1040,6 +1943,11 @@ function copyCartToClipboard() {
     text += `${idx + 1}. [Cant: ${qty}] ${item.design.name}\n`;
     text += `   Broca: ${item.file.broca}\n`;
     text += `   Medidas: ${dims}\n`;
+    const gInfo = gcodeInfoCache.get(item.file.path);
+    if (gInfo && gInfo.supported) {
+      text += `   Contorno .nc: ${gInfo.contour_label} | Z máx: ${gInfo.z_max_depth_mm} mm | Vueltas: ${gInfo.outer_passes} (${gInfo.stepdown_label})\n`;
+      text += `   Husillo: ${gInfo.spindle_direction} · ${gInfo.rpm_label} | Avance: ${gInfo.cut_feed_label} | ${gInfo.contour_direction_short}\n`;
+    }
     text += `   Archivo: ${item.file.name}\n`;
     text += `   Ruta: ${item.file.path}\n\n`;
   });
@@ -1071,7 +1979,11 @@ function downloadCartTxt() {
   let text = 'LISTA DE CORTE CNC\n==================\n\n';
   keys.forEach((fileId, idx) => {
     const item = cartItems[fileId];
+    const gInfo = gcodeInfoCache.get(item.file.path);
     text += `${idx + 1}. [Cant: ${item.qty || 1}] ${item.design.name} [Broca: ${item.file.broca}] (${item.file.dim_label})\n`;
+    if (gInfo && gInfo.supported) {
+      text += `   Contorno .nc: ${gInfo.contour_label} | Z máx: ${gInfo.z_max_depth_mm} mm | Vueltas: ${gInfo.outer_passes} (${gInfo.stepdown_label}) | ${gInfo.rpm_label} | ${gInfo.cut_feed_label}\n`;
+    }
     text += `   Archivo: ${item.file.name}\n   Ruta: ${item.file.path}\n\n`;
   });
 

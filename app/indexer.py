@@ -23,6 +23,7 @@ CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 CUT_EXTS = (".nc", ".gcode", ".ngc", ".tap", ".dxf", ".c2d")
+BROCA_SUBFOLDERS = {"1.5", "2", "2.5", "3", "NORMAL_", "MIRROR_", ".NC", "NC"}
 
 if os.name == "nt":
     user_prof = os.environ.get("USERPROFILE", r"C:\Users\rober")
@@ -311,11 +312,65 @@ def extract_dimensions_from_name(filename: str):
     return 0.0, 0.0, "Medida Estándar"
 
 
+def _has_c2d_schema(collections_data: list) -> bool:
+    """Verifica si la caché JSON ya incluye los campos de detección .c2d."""
+    for col in collections_data or []:
+        for folder in col.get("folders", []):
+            designs = folder.get("designs", [])
+            if designs:
+                return "has_c2d" in designs[0]
+    return True
+
+
+def _detect_c2d_for_design(dobj: dict) -> tuple[list[str], list[str]]:
+    """Detecta archivos fuente .c2d asociados a un diseño en su carpeta y variantes."""
+    seen_paths: dict[str, str] = {}
+
+    for v in dobj.get("variants", []):
+        vpath = v.get("path") or ""
+        vext = str(v.get("ext", "")).lower()
+        vname = str(v.get("name", "")).lower()
+        if vpath and (vext == ".c2d" or vname.endswith(".c2d")):
+            abs_p = os.path.abspath(vpath)
+            seen_paths[abs_p] = vpath
+
+    candidate_dirs = set()
+    if dobj.get("folder_path"):
+        candidate_dirs.add(dobj["folder_path"])
+    for v in dobj.get("variants", []):
+        if v.get("folder_path"):
+            candidate_dirs.add(v["folder_path"])
+
+    dirs_to_scan = set(candidate_dirs)
+    for d in candidate_dirs:
+        p = Path(d)
+        if p.name.upper() in BROCA_SUBFOLDERS and str(p.parent):
+            dirs_to_scan.add(str(p.parent))
+
+    for d in dirs_to_scan:
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            with os.scandir(d) as entries:
+                for entry in entries:
+                    if entry.is_file() and entry.name.lower().endswith(".c2d"):
+                        abs_p = os.path.abspath(entry.path)
+                        seen_paths[abs_p] = entry.path
+        except OSError:
+            continue
+
+    sorted_paths = sorted(seen_paths.values(), key=lambda p: (Path(p).name.lower(), p.lower()))
+    sorted_names = [Path(p).name for p in sorted_paths]
+    return sorted_names, sorted_paths
+
+
 def scan_all_designs(force_refresh: bool = False):
     if not force_refresh and DATA_FILE.exists():
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                cached = json.load(f)
+            if _has_c2d_schema(cached):
+                return cached
         except Exception as e:
             print(f"Error reading cache data: {e}")
 
@@ -360,16 +415,16 @@ def scan_all_designs(force_refresh: bool = False):
 
     if MASTER_ROOT.exists():
         for root, _dirs, files in os.walk(MASTER_ROOT):
-            if any(p in root.upper() for p in ["DEMO", "DEMOS", ".GIT", "TMP"]):
+            rel = os.path.relpath(root, MASTER_ROOT)
+            p_up = rel.upper()
+            if any(p in p_up for p in ["DEMO", "DEMOS", ".GIT", "TMP", ".BACKUPS"]):
                 continue
 
             nc_files = [f for f in files if f.lower().endswith(CUT_EXTS)]
             if not nc_files:
                 continue
 
-            rel = os.path.relpath(root, MASTER_ROOT)
             parts = rel.split(os.sep)
-            p_up = rel.upper()
 
             if "AMBAR" in p_up:
                 col_id = "ambar"
@@ -517,6 +572,14 @@ def scan_all_designs(force_refresh: bool = False):
                     if any(v.get("is_updated") for v in dobj["variants"]):
                         dobj["is_updated"] = True
 
+                c2d_files, c2d_paths = _detect_c2d_for_design(dobj)
+                dobj["c2d_files"] = c2d_files
+                dobj["c2d_paths"] = c2d_paths
+                dobj["c2d_count"] = len(c2d_paths)
+                dobj["has_c2d"] = len(c2d_paths) > 0
+                dobj["nc_count"] = sum(1 for v in dobj["variants"] if v.get("has_gcode"))
+                dobj["has_nc"] = dobj["nc_count"] > 0
+
                 designs_list.append(dobj)
 
             designs_list.sort(key=lambda x: x["name"].lower())
@@ -526,6 +589,8 @@ def scan_all_designs(force_refresh: bool = False):
             fobj["total_files"] = sum(d["variants_count"] for d in designs_list)
             fobj["updated_count"] = sum(1 for d in designs_list if d.get("is_updated") and not d.get("is_ignored"))
             fobj["pending_count"] = sum(1 for d in designs_list if not d.get("is_updated") and not d.get("is_ignored"))
+            fobj["with_c2d_count"] = sum(1 for d in designs_list if d.get("has_c2d") and not d.get("is_ignored"))
+            fobj["missing_c2d_count"] = sum(1 for d in designs_list if not d.get("has_c2d") and not d.get("is_ignored"))
             del fobj["designs_dict"]
             folder_list.append(fobj)
 
@@ -535,6 +600,8 @@ def scan_all_designs(force_refresh: bool = False):
         cdata["total_designs"] = sum(f["designs_count"] for f in folder_list)
         cdata["updated_count"] = sum(f["updated_count"] for f in folder_list)
         cdata["pending_count"] = sum(f["pending_count"] for f in folder_list)
+        cdata["with_c2d_count"] = sum(f["with_c2d_count"] for f in folder_list)
+        cdata["missing_c2d_count"] = sum(f["missing_c2d_count"] for f in folder_list)
         result_collections.append(cdata)
 
     with open(DATA_FILE, "w", encoding="utf-8") as f:

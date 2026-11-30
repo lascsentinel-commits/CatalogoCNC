@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Catálogo CNC · Ámbar del Sur &amp; Guissel</title>
+  <title>EditCatalogoCNC · Ámbar del Sur &amp; Guissel</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,13 +19,15 @@
           <circle cx="12" cy="12" r="3"/>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
         </svg>
-        <span class="logo-title">Catálogo CNC</span>
+        <span class="logo-title">EditCatalogoCNC</span>
       </div>
       <div class="stats-pills" id="statsPills">
         <span class="pill" id="statFolders">Carpetas: --</span>
         <span class="pill" id="statDesigns">Diseños: --</span>
         <span class="pill pill-red" id="statPending">🔴 Faltan: --</span>
         <span class="pill pill-green" id="statReady">🟢 Listos: --</span>
+        <span class="pill pill-cyan" id="statWithC2d">📐 Con .c2d: --</span>
+        <span class="pill pill-amber" id="statMissingC2d">⚠️ Sin .c2d: --</span>
       </div>
     </div>
 
@@ -108,14 +110,27 @@
 
         <div class="filter-status-bar" role="group" aria-label="Filtrar por estado de imagen real">
           <span class="filter-bar-label">Separar por foto real:</span>
-          <button id="btnFilterAll" class="btn-filter-status active" onclick="setStatusFilter('all')">
+          <button id="btnFilterAll" class="btn-filter-status active" aria-pressed="true" onclick="setStatusFilter('all')">
             📋 Todos (<span id="countFilterAll">0</span>)
           </button>
-          <button id="btnFilterPending" class="btn-filter-status btn-filter-pending" onclick="setStatusFilter('pending')">
+          <button id="btnFilterPending" class="btn-filter-status btn-filter-pending" aria-pressed="false" onclick="setStatusFilter('pending')">
             🔴 Faltan Imagen (<span id="countFilterPending">0</span>)
           </button>
-          <button id="btnFilterReady" class="btn-filter-status btn-filter-ready" onclick="setStatusFilter('updated')">
+          <button id="btnFilterReady" class="btn-filter-status btn-filter-ready" aria-pressed="false" onclick="setStatusFilter('updated')">
             🟢 Listos con Foto (<span id="countFilterReady">0</span>)
+          </button>
+        </div>
+
+        <div class="filter-status-bar" role="group" aria-label="Filtrar por presencia de archivo fuente .c2d">
+          <span class="filter-bar-label">Archivo .c2d:</span>
+          <button id="btnFilterC2dAll" class="btn-filter-status active" aria-pressed="true" onclick="setC2dFilter('all')">
+            Todos (<span id="countC2dAll">0</span>)
+          </button>
+          <button id="btnFilterC2dYes" class="btn-filter-status btn-filter-c2d-yes" aria-pressed="false" onclick="setC2dFilter('with_c2d')">
+            📐 Con .c2d (<span id="countC2dYes">0</span>)
+          </button>
+          <button id="btnFilterC2dNo" class="btn-filter-status btn-filter-c2d-no" aria-pressed="false" onclick="setC2dFilter('missing_c2d')">
+            ⚠️ Falta .c2d (<span id="countC2dNo">0</span>)
           </button>
         </div>
       </div>
@@ -173,6 +188,31 @@
       </div>
     </div>
   </aside>
+
+  <!-- Modal Nativo Ficha Técnica / Editor G-code (.nc) -->
+  <dialog id="gcodeModal" class="gcode-dialog" closedby="any" aria-labelledby="gcodeModalTitle">
+    <div class="gcode-dialog-header">
+      <div class="gcode-dialog-headings">
+        <h1 id="gcodeModalTitle" class="gcode-dialog-title">Ficha Técnica G-code</h1>
+        <p id="gcodeModalSubtitle" class="gcode-dialog-subtitle"></p>
+      </div>
+      <div class="gcode-dialog-tabs" role="group" aria-label="Modo del panel G-code">
+        <button type="button" id="btnGcodeTabView" class="gcode-tab-btn active" aria-pressed="true">📊 Ficha y Código</button>
+        <button type="button" id="btnGcodeTabEdit" class="gcode-tab-btn" aria-pressed="false">✏️ Editar Parámetros .nc</button>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="btn-icon" autofocus aria-label="Cerrar ficha técnica">✕</button>
+      </form>
+    </div>
+    <div id="gcodeFormAnnouncer" class="visually-hidden" aria-live="polite"></div>
+    <div id="gcodeModalBody" class="gcode-dialog-body"></div>
+    <div class="gcode-dialog-footer">
+      <button type="button" id="btnCopyGcodeSpecs" class="btn-secondary btn-sm">📋 Copiar Ficha Técnica</button>
+      <form method="dialog">
+        <button type="submit" class="btn-primary btn-sm">Cerrar</button>
+      </form>
+    </div>
+  </dialog>
 
   <!-- Toast -->
   <div id="toast" class="toast">Mensaje copiado</div>

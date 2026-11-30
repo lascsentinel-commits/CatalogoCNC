@@ -1,9 +1,13 @@
 import os
 import re
+import sys
+import json
 import glob
 import shutil
+import tempfile
 import subprocess
 import base64
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, HTTPException
@@ -28,10 +32,32 @@ from app.indexer import (
     CACHE_DIR,
     CAPTURES_DIR,
     BASE_DIR,
+    MASTER_ROOT,
 )
-from app.gcode_parser import generate_toolpath_svg
+from app.gcode_parser import generate_toolpath_svg, parse_gcode_details, transform_gcode_text
 
-app = FastAPI(title="Catálogo CNC · Ámbar del Sur & Guissel", version="3.0.0")
+_BACKUP_AGENTS_DIR = "/home/dhamit/Documentos/MYCreIAtedAPPs/.agents/scripts"
+if _BACKUP_AGENTS_DIR not in sys.path:
+    sys.path.insert(0, _BACKUP_AGENTS_DIR)
+try:
+    from backup_helper import respaldar_archivo as _agent_respaldar_archivo
+except Exception:
+    _agent_respaldar_archivo = None
+
+
+def _backup_nc_file(file_path: Path) -> str:
+    """Crea respaldo con timestamp en .backups/ antes de sobrescribir un archivo .nc."""
+    if _agent_respaldar_archivo is not None:
+        return _agent_respaldar_archivo(str(file_path), ".backups")
+    bdir = file_path.parent / ".backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst = bdir / f"{file_path.name}.bak_{ts}"
+    shutil.copy2(file_path, dst)
+    return str(dst)
+
+
+app = FastAPI(title="EditCatalogoCNC · Ámbar del Sur & Guissel", version="3.1.0")
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -70,13 +96,37 @@ INVALID_NAME_CHARS = set('/\\:*?"<>|')
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 
-def _allowed_roots() -> tuple[Path, ...]:
-    roots = [cnc_indexer.MASTER_ROOT, cnc_indexer.CAPTURES_DIR, cnc_indexer.CACHE_DIR]
+_ORIG_MASTER_ROOT = MASTER_ROOT
+
+
+def _parse_extra_roots() -> list[Path]:
     extra = os.environ.get("CNC_EXTRA_ROOTS", "")
-    for item in extra.split(os.pathsep):
-        if item.strip():
-            roots.append(Path(item.strip()))
-    return tuple(roots)
+    sep_pattern = r"[,;]" if os.name == "nt" else r"[,:]"
+    out: list[Path] = []
+    for item in re.split(sep_pattern, extra):
+        cleaned = item.strip()
+        if cleaned:
+            out.append(Path(cleaned).expanduser())
+    return out
+
+
+def _effective_master_root() -> Path:
+    if MASTER_ROOT != _ORIG_MASTER_ROOT:
+        return MASTER_ROOT
+    return cnc_indexer.MASTER_ROOT
+
+
+def _catalog_cut_roots() -> tuple[Path, ...]:
+    return (_effective_master_root(), *_parse_extra_roots())
+
+
+def _allowed_roots() -> tuple[Path, ...]:
+    return (
+        _effective_master_root(),
+        cnc_indexer.CAPTURES_DIR,
+        cnc_indexer.CACHE_DIR,
+        *_parse_extra_roots(),
+    )
 
 
 def _validate_safe_path(raw_path: Optional[str], roots: Optional[tuple[Path, ...]] = None) -> Path:
@@ -158,7 +208,7 @@ async def get_index():
     if index_file.exists():
         with open(index_file, "r", encoding="utf-8") as f:
             return f.read()
-    return "<h1>Catálogo CNC cargando...</h1>"
+    return "<h1>EditCatalogoCNC cargando...</h1>"
 
 
 @app.get("/api/collections")
@@ -166,6 +216,7 @@ async def get_collections(
     search: Optional[str] = None,
     filter_type: str = "active",     # active, ignored, all
     status_filter: str = "all",      # all, pending (rojos), updated (verdes)
+    c2d_filter: str = "all",         # all, with_c2d, missing_c2d
 ):
     collections = scan_all_designs(force_refresh=False)
     ignored_folders = load_ignored_folders()
@@ -176,6 +227,8 @@ async def get_collections(
     total_designs = 0
     updated_designs_count = 0
     pending_designs_count = 0
+    with_c2d_designs_count = 0
+    missing_c2d_designs_count = 0
 
     q = search.lower().strip() if search else None
 
@@ -197,9 +250,11 @@ async def get_collections(
             if filter_type == "ignored" and not is_folder_ign:
                 continue
 
-            # Contar pendientes / listos reales de la carpeta antes del status_filter
+            # Contar pendientes / listos y presencia de .c2d reales antes de filtrar
             folder_ready_cnt = 0
             folder_pending_cnt = 0
+            folder_with_c2d_cnt = 0
+            folder_missing_c2d_cnt = 0
             filtered_designs = []
 
             for des in folder["designs"]:
@@ -213,6 +268,7 @@ async def get_collections(
                     continue
 
                 is_up = bool(des.get("is_updated"))
+                has_c2d = bool(des.get("has_c2d"))
                 if not is_des_ign:
                     if is_up:
                         folder_ready_cnt += 1
@@ -220,22 +276,33 @@ async def get_collections(
                     else:
                         folder_pending_cnt += 1
                         pending_designs_count += 1
+                    if has_c2d:
+                        folder_with_c2d_cnt += 1
+                        with_c2d_designs_count += 1
+                    else:
+                        folder_missing_c2d_cnt += 1
+                        missing_c2d_designs_count += 1
 
                 if status_filter == "pending" and is_up:
                     continue
                 if status_filter == "updated" and not is_up:
+                    continue
+                if c2d_filter == "with_c2d" and not has_c2d:
+                    continue
+                if c2d_filter == "missing_c2d" and has_c2d:
                     continue
 
                 if q:
                     m_name = q in des["name"].lower()
                     m_cat = q in des["category"].lower()
                     m_file = any(q in f["name"].lower() for f in des.get("variants", []))
-                    if not (m_name or m_cat or m_file):
+                    m_c2d = any(q in c.lower() for c in des.get("c2d_files", []))
+                    if not (m_name or m_cat or m_file or m_c2d):
                         continue
 
                 filtered_designs.append(des)
 
-            if status_filter in ("pending", "updated") and not filtered_designs:
+            if (status_filter in ("pending", "updated") or c2d_filter in ("with_c2d", "missing_c2d")) and not filtered_designs:
                 continue
             if q and not filtered_designs and q not in folder["name"].lower():
                 continue
@@ -253,6 +320,8 @@ async def get_collections(
                 "total_files": sum(d.get("variants_count", len(d.get("variants", []))) for d in filtered_designs),
                 "updated_count": folder_ready_cnt,
                 "pending_count": folder_pending_cnt,
+                "with_c2d_count": folder_with_c2d_cnt,
+                "missing_c2d_count": folder_missing_c2d_cnt,
                 "is_ignored": is_folder_ign,
                 "designs": filtered_designs,
             }
@@ -265,6 +334,8 @@ async def get_collections(
         col_copy["total_designs"] = sum(f["designs_count"] for f in col_copy["folders"])
         col_copy["updated_count"] = sum(f["updated_count"] for f in col_copy["folders"])
         col_copy["pending_count"] = sum(f["pending_count"] for f in col_copy["folders"])
+        col_copy["with_c2d_count"] = sum(f["with_c2d_count"] for f in col_copy["folders"])
+        col_copy["missing_c2d_count"] = sum(f["missing_c2d_count"] for f in col_copy["folders"])
         result.append(col_copy)
 
     return {
@@ -273,6 +344,8 @@ async def get_collections(
         "total_designs": total_designs,
         "updated_designs_count": updated_designs_count,
         "pending_designs_count": pending_designs_count,
+        "with_c2d_designs_count": with_c2d_designs_count,
+        "missing_c2d_designs_count": missing_c2d_designs_count,
         "ignored_folders_count": len(ignored_folders),
         "ignored_designs_count": len(ignored_designs),
     }
@@ -367,12 +440,13 @@ async def toggle_design_updated(req: ToggleUpdatedRequest):
 
 @app.get("/api/preview-svg")
 async def get_preview_svg(path: str):
-    p = _validate_safe_path(path, (cnc_indexer.MASTER_ROOT,))
+    p = _validate_safe_path(path, _catalog_cut_roots())
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="Archivo no encontrado")
 
+    st = p.stat()
     safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", p.stem)[:60]
-    cache_key = f"{safe_stem}_{get_hash(str(p))}_{p.stat().st_size}.svg"
+    cache_key = f"{safe_stem}_{get_hash(str(p))}_{st.st_size}_{int(st.st_mtime)}.svg"
     cached_file = (cnc_indexer.CACHE_DIR / cache_key).resolve()
     if not cached_file.is_relative_to(cnc_indexer.CACHE_DIR.resolve()):
         raise HTTPException(status_code=400, detail="Clave de caché inválida")
@@ -388,6 +462,164 @@ async def get_preview_svg(path: str):
         f.write(svg_code)
 
     return Response(content=svg_code, media_type="image/svg+xml")
+
+
+@app.get("/api/gcode-info")
+async def get_gcode_info(path: str):
+    """Retorna métricas técnicas completas de un archivo .nc / .gcode / .tap (con caché en disco)."""
+    p = _validate_safe_path(path, _catalog_cut_roots())
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+
+    st = p.stat()
+    cache_file = (
+        cnc_indexer.CACHE_DIR / f"gcode_info_v2_{get_hash(str(p))}_{st.st_size}_{int(st.st_mtime)}.json"
+    ).resolve()
+    if not cache_file.is_relative_to(cnc_indexer.CACHE_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="Clave de caché inválida")
+    if cache_file.exists():
+        try:
+            with open(cache_file, "r", encoding="utf-8") as cf:
+                return json.load(cf)
+        except Exception:
+            pass
+
+    info = parse_gcode_details(str(p))
+    try:
+        with open(cache_file, "w", encoding="utf-8") as cf:
+            json.dump(info, cf, ensure_ascii=False)
+    except Exception:
+        pass
+    return info
+
+
+class GcodeEditRequest(BaseModel):
+    file_path: str
+    width_mm: Optional[float] = None
+    height_mm: Optional[float] = None
+    z_max_depth_mm: Optional[float] = None
+    safe_z_mm: Optional[float] = None
+    outer_passes: Optional[int] = None
+    stepdown_mm: Optional[float] = None
+    rpm: Optional[float] = None
+    spindle_code: Optional[str] = None
+    cut_feed_mm_min: Optional[float] = None
+    plunge_feed_mm_min: Optional[float] = None
+    contour_direction: Optional[str] = None
+    dry_run: bool = False
+    save_mode: str = "overwrite"  # "overwrite" | "copy"
+    copy_name: Optional[str] = None
+
+
+def _write_atomic_text(target: Path, text: str) -> None:
+    fd, tmp_path = tempfile.mkstemp(prefix=".cnc_edit_", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tf:
+            tf.write(text)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+        raise
+
+
+@app.post("/api/gcode-edit")
+async def edit_gcode_file(req: GcodeEditRequest):
+    """Edita parámetros físicos del G-code con dry-run, respaldo previo, validación round-trip y escritura atómica."""
+    p = _validate_safe_path(req.file_path, _catalog_cut_roots())
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    if req.save_mode not in ("overwrite", "copy"):
+        raise HTTPException(status_code=400, detail="save_mode debe ser 'overwrite' o 'copy'")
+
+    edits = {
+        "width_mm": req.width_mm,
+        "height_mm": req.height_mm,
+        "z_max_depth_mm": req.z_max_depth_mm,
+        "safe_z_mm": req.safe_z_mm,
+        "outer_passes": req.outer_passes,
+        "stepdown_mm": req.stepdown_mm,
+        "rpm": req.rpm,
+        "spindle_code": req.spindle_code,
+        "cut_feed_mm_min": req.cut_feed_mm_min,
+        "plunge_feed_mm_min": req.plunge_feed_mm_min,
+        "contour_direction": req.contour_direction,
+    }
+
+    raw_text = p.read_text(encoding="utf-8", errors="ignore")
+    try:
+        transformed = transform_gcode_text(raw_text, p.name, p.suffix, edits)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error transformando G-code: {e}")
+
+    if req.dry_run:
+        return {
+            "success": True,
+            "dry_run": True,
+            "saved_path": str(p),
+            "saved_name": p.name,
+            "before": transformed["before"],
+            "after": transformed["after"],
+            "warnings": transformed["warnings"],
+            "changes": transformed["changes"],
+        }
+
+    target_path = p
+    backup_path = None
+    if req.save_mode == "copy":
+        raw_copy = (req.copy_name or "").strip()
+        if not raw_copy:
+            raw_copy = f"{p.stem}_editado{p.suffix}"
+        if (
+            raw_copy in (".", "..")
+            or ".." in raw_copy
+            or any(ch in INVALID_NAME_CHARS for ch in raw_copy)
+        ):
+            raise HTTPException(status_code=400, detail="Nombre de copia inválido (contiene caracteres prohibidos)")
+        if p.suffix and not raw_copy.lower().endswith(p.suffix.lower()):
+            raw_copy = f"{raw_copy}{p.suffix}"
+        target_path = _validate_safe_path(str(p.parent / raw_copy), _catalog_cut_roots())
+        if target_path.exists():
+            raise HTTPException(status_code=409, detail=f"Ya existe el archivo '{target_path.name}' en la carpeta")
+    else:
+        backup_path = _backup_nc_file(p)
+
+    _write_atomic_text(target_path, transformed["gcode"])
+
+    st = target_path.stat()
+    new_info = parse_gcode_details(str(target_path))
+    cache_file = (
+        cnc_indexer.CACHE_DIR / f"gcode_info_v2_{get_hash(str(target_path))}_{st.st_size}_{int(st.st_mtime)}.json"
+    ).resolve()
+    if cache_file.is_relative_to(cnc_indexer.CACHE_DIR.resolve()):
+        try:
+            with open(cache_file, "w", encoding="utf-8") as cf:
+                json.dump(new_info, cf, ensure_ascii=False)
+        except Exception:
+            pass
+
+    if req.save_mode == "copy":
+        scan_all_designs(force_refresh=True)
+
+    return {
+        "success": True,
+        "dry_run": False,
+        "save_mode": req.save_mode,
+        "saved_path": str(target_path),
+        "saved_name": target_path.name,
+        "backup_path": backup_path,
+        "before": transformed["before"],
+        "after": new_info,
+        "warnings": transformed["warnings"],
+        "changes": transformed["changes"],
+    }
 
 
 @app.get("/api/image")
@@ -452,8 +684,8 @@ async def open_folder(req: OpenFolderRequest):
             return {"success": True, "message": f"Carpeta abierta: {target_dir.name}"}
         else:
             env = os.environ.copy()
-            env["DISPLAY"] = ":0"
-            env["XAUTHORITY"] = "/home/dhamit/.Xauthority"
+            env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+            env["XAUTHORITY"] = os.environ.get("XAUTHORITY", str(Path.home() / ".Xauthority"))
             subprocess.Popen(["thunar", str(target_dir)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return {"success": True, "message": f"Carpeta abierta: {target_dir.name}"}
     except Exception as e:

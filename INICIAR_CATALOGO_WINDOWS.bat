@@ -1,8 +1,8 @@
 @echo off
-title Catalogo CNC - Ambar del Sur y Guissel
+title EditCatalogoCNC - Ambar del Sur y Guissel
 cd /d "%~dp0"
 echo ======================================================================
-echo   Iniciando Catalogo CNC en http://localhost:8090 ...
+echo   Iniciando EditCatalogoCNC en http://localhost:8090 ...
 echo ======================================================================
 
 python -c "import fastapi, uvicorn, pydantic, PIL, multipart" 2>nul
