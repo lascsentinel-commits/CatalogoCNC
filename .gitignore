@@ -17,3 +17,7 @@ windows_explorer_integration/ugs_path.txt
 *.pyc
 *.db
 *.sqlite*
+
+# Security hygiene (LASC Security Guardian)
+*.pem
+*.key
